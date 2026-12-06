@@ -1272,7 +1272,13 @@ static void HandleAcceptCompletion(struct UringRing * r,struct io_uring_cqe * cq
      if (slot<r->connectionSlots)
       {
         struct UringConnection * conn = &r->connections[slot];
-        unsigned int generation = conn->generation + 1;
+        //FIX (connection hang after 2^24 reuses of a slot) : user_data and defer tokens only carry the low 24 bits
+        //of the generation ( see URING_USER_DATA ) but HandleRecvCompletion() and the send/batch checks compared
+        //them against the full 32-bit conn->generation. Since the kernel's alloc_hint keeps handing back the slot
+        //that was just freed , one slot reached generation 0x1000000 after ~16.7M connections and from then on every
+        //receive on it looked stale : bytes were dropped , the connection was never closed and the client hung.
+        //Wrapping the generation itself to 24 bits keeps every comparison ( masked or not ) consistent.
+        unsigned int generation = (conn->generation + 1) & 0xFFFFFF;
 
         //A slot can come back into use while it is still linked into one of this ring's queues : a connection
         //that closes while queued is left to be skipped when it comes up rather than unlinked , which is what

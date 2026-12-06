@@ -207,20 +207,71 @@ unsigned int cache_FindResource(struct AmmServer_Instance * instance,const char 
 
 /*This is the Create Index Function , Nothing is sorted so we just append our cache item list with another one..
   Also for now only the hash is used to retrieve it ( talk about a sloppy implementation ) */
-int cache_CreateResource(struct AmmServer_Instance * instance,const char * resource,unsigned int * index)
+/*
+  FIX (race / heap overflow) : Creating cache entries used to be completely unsynchronized , and an entry was
+  published to the hashmap BEFORE it was filled in. Serving threads call cache_AddFile() concurrently on cache
+  misses , so :
+    - two threads could both read loaded_cache_items before either incremented it and get the SAME index
+      ( one file's buffer leaked and one URL served the other file's bytes ) ,
+    - a second request for the same new file could find the key in the hashmap while the entry was still being
+      loaded and dereference a NULL contentSize .
+  cacheCreationLock now serializes every "reserve index -> fill entry -> publish to hashmap" sequence , and
+  entries are only published ( hashmap key added + loaded_cache_items incremented ) once they are complete.
+  Lookups ( cache_FindResource ) do not take this lock , the hashmap has its own internal lock and the cache
+  array itself is allocated once and never moved , so readers only ever see fully populated entries.
+  The lock is static ( shared by all instances in the process ) , it is only taken on the cache-miss / registration
+  path so the extra serialization between instances is not significant.
+*/
+static pthread_mutex_t cacheCreationLock = PTHREAD_MUTEX_INITIALIZER;
+
+/*Reserve the next free cache slot WITHOUT publishing it. Must be called with cacheCreationLock held.
+  The slot only becomes visible to other threads after cache_PublishIndex_Locked() */
+static int cache_ReserveIndex_Locked(struct AmmServer_Instance * instance,const char * resource,unsigned int * index)
 {
   struct cache_item * cache = (struct cache_item *) instance->cache;
   if (cache==0) { errorID(ASV_ERROR_CACHE_NOT_ALLOCATED); return 0; }
 
-  if ((unsigned int) MAX_CACHE_SIZE_IN_MB<=instance->loaded_cache_items+1) { fprintf(stderr,"Cache is full , Could not Create_CacheItem(%s)",resource); return 0; }
-  *index=instance->loaded_cache_items++;
+  //FIX (heap overflow) : This bound used to be checked against MAX_CACHE_SIZE_IN_MB ( a memory budget in megabytes )
+  //instead of MAX_SEPERATE_CACHE_ITEMS , which is what the cache array was actually sized for in cache_Initialize()
+  //( MAX_SEPERATE_CACHE_ITEMS+1 entries ). With e.g. MaxCacheSize 2048 and 1024 items , indices past the end of
+  //the heap array were handed out and written to. With the defaults ( 128MB / 1024 items ) it instead capped the
+  //cache at 127 entries.
+  if (instance->loaded_cache_items >= (unsigned int) MAX_SEPERATE_CACHE_ITEMS)
+     { fprintf(stderr,"Cache is full ( %u items ) , Could not Create_CacheItem(%s)\n",instance->loaded_cache_items,resource); return 0; }
 
-   if ( hashMap_AddULong((struct hashMap *) instance->cacheHashMap ,resource,(unsigned long) *index) )
+  //Since we hold cacheCreationLock and only cache_PublishIndex_Locked() increments loaded_cache_items ,
+  //the next slot is always loaded_cache_items. If filling it fails it is simply not published , so the
+  //same slot is reused by the next creation ( a failed load no longer permanently consumes a slot , which
+  //previously let ~127 requests for nonexistent files fill up the cache for good ).
+  *index=instance->loaded_cache_items;
+  memset((void*) &cache[*index],0,sizeof(struct cache_item));
+  return 1;
+}
+
+/*Make a completely filled in slot visible to the rest of the server. Must be called with cacheCreationLock held */
+static int cache_PublishIndex_Locked(struct AmmServer_Instance * instance,const char * resource,unsigned int index)
+{
+  //Count it first so cache_Destroy() frees it even if the hashmap insertion below fails
+  instance->loaded_cache_items=index+1;
+
+  if ( hashMap_AddULong((struct hashMap *) instance->cacheHashMap ,resource,(unsigned long) index) )
    {
       AmmServer_Success("Added resource %s | %u items loaded",resource,instance->loaded_cache_items);
+      return 1;
    }
 
-  return 1;
+  AmmServer_Error("Could not add resource %s to the cache hashmap\n",resource);
+  return 0;
+}
+
+int cache_CreateResource(struct AmmServer_Instance * instance,const char * resource,unsigned int * index)
+{
+  //Creates an empty ( zeroed ) published entry , used for rules ( see cache_AddDoNOTCacheRuleForResource )
+  pthread_mutex_lock(&cacheCreationLock);
+  int result = ( (cache_ReserveIndex_Locked(instance,resource,index)) &&
+                 (cache_PublishIndex_Locked(instance,resource,*index)) );
+  pthread_mutex_unlock(&cacheCreationLock);
+  return result;
 }
 
 /*This is the Destroy Index Function , it isn't implemented , as one can see.. */
@@ -294,10 +345,14 @@ int cache_LoadResourceFromDisk(struct AmmServer_Instance * instance,const char *
 
   fclose(pFile);
   // file has been cached , so time to fill in its details..
-  cache[*index].content = buffer;
   if ( cache[*index].contentSize!= 0 ) { free (cache[*index].contentSize); cache[*index].contentSize=0; }
-  cache[*index].contentSize = (unsigned long * ) malloc(sizeof (unsigned long));
-  *cache[*index].contentSize = lSize;
+  //FIX (NULL dereference) : This malloc was unchecked and content was assigned before contentSize existed ,
+  //so a reader could see content!=0 with contentSize==0. Allocate first , then fill both.
+  unsigned long * contentSize = (unsigned long * ) malloc(sizeof (unsigned long));
+  if (contentSize==0) { fprintf(stderr,"Could not allocate content size for cache item %s\n",filename); free(buffer); return 0; }
+  *contentSize = lSize;
+  cache[*index].contentSize = contentSize;
+  cache[*index].content = buffer;
 
 
 
@@ -320,22 +375,35 @@ int cache_LoadResourceFromDisk(struct AmmServer_Instance * instance,const char *
 
 int cache_AddFile(struct AmmServer_Instance * instance,const char * filename,unsigned int * index,struct stat * last_modification)
 {
-  if (!cache_CreateResource(instance,filename,index)) { /*We couldn't allocate a new index for this file */ return 0; }
-
   struct cache_item * cache = (struct cache_item *) instance->cache;
+  if (cache==0) { errorID(ASV_ERROR_CACHE_NOT_ALLOCATED); return 0; }
+
+  //FIX (race) : The whole "reserve -> load -> publish" sequence now runs under cacheCreationLock ( see the comment
+  //above cache_ReserveIndex_Locked ). The entry is only added to the hashmap after it has been completely loaded ,
+  //so concurrent lookups can never observe a half-filled entry. Note that the disk read happens with the lock held ,
+  //which serializes concurrent cache MISSES ( never cache hits ) , a fair price for a one-time load per file.
+  pthread_mutex_lock(&cacheCreationLock);
+
+  //Another thread may have cached this very file while we were waiting for the lock , if so just reuse its entry
+  //instead of loading ( and leaking ) a second copy.
+  if (cache_FindResource(instance,filename,index))
+   {
+     pthread_mutex_unlock(&cacheCreationLock);
+     return 1;
+   }
+
+  if (!cache_ReserveIndex_Locked(instance,filename,index)) { /*We couldn't allocate a new index for this file */ pthread_mutex_unlock(&cacheCreationLock); return 0; }
 
   fprintf(stderr,"Adding file %s to cache ( %0.2f / %u MB )\n",filename,(float) instance->loaded_cache_items_Kbytes/1048576 ,(unsigned int)  MAX_CACHE_SIZE_IN_MB);
-
-  //first to clear this cache item
-  /* We clear everything using memset ! */
-  memset((void*) &cache[*index],0,sizeof(struct cache_item));
 
   if (!cache_LoadResourceFromDisk(instance,filename,index))
    {
        fprintf(stderr,"Could not read file %s into memory\n",filename);
-       fprintf(stderr,"Erasing index from memory\n");
-       cache_DestroyResource(index);
+       //FIX : The reserved slot was never published , so clearing it is all that is needed to give it back
+       //( previously the slot was lost forever since cache_DestroyResource() is not implemented ).
+       memset((void*) &cache[*index],0,sizeof(struct cache_item));
        *index=0;
+       pthread_mutex_unlock(&cacheCreationLock);
        return 0;
    }
 
@@ -352,7 +420,10 @@ int cache_AddFile(struct AmmServer_Instance * instance,const char * filename,uns
     cache[*index].modification.year=EPOCH_YEAR_IN_TM_YEAR+ptm->tm_year;
    }
 
-  return 1;
+  //FIX (race) : Only now that the entry is completely filled do we make it visible to lookups
+  int published = cache_PublishIndex_Locked(instance,filename,*index);
+  pthread_mutex_unlock(&cacheCreationLock);
+  return published;
 }
 
 int cache_AddMemoryBlock(struct AmmServer_Instance * instance,struct AmmServer_RH_Context * context)
@@ -370,7 +441,11 @@ int cache_AddMemoryBlock(struct AmmServer_Instance * instance,struct AmmServer_R
   ReducePathSlashes_Inplace(full_filename);
 
   unsigned int index=0;
-  if (! cache_CreateResource(instance,full_filename,&index) ) { errorID(ASV_ERROR_CACHE_COULD_NOT_CREATE_RESOURCE); return 0; }
+  //FIX (race) : Same reserve -> fill -> publish sequence as cache_AddFile() , so a resource handler registered
+  //while the server is already serving is never visible with a NULL callback / content pointer.
+  pthread_mutex_lock(&cacheCreationLock);
+  if (! cache_ReserveIndex_Locked(instance,full_filename,&index) )
+     { pthread_mutex_unlock(&cacheCreationLock); errorID(ASV_ERROR_CACHE_COULD_NOT_CREATE_RESOURCE); return 0; }
 
   cache[index].content = context->requestContext.content;
   cache[index].contentSize = &context->requestContext.contentSize;
@@ -379,6 +454,10 @@ int cache_AddMemoryBlock(struct AmmServer_Instance * instance,struct AmmServer_R
 
   cache[index].dynamicRequest = context; // This should also pass the timeout value
   cache[index].dynamicRequestCallbackFunction = context->dynamicRequestCallbackFunction;
+
+  int published = cache_PublishIndex_Locked(instance,full_filename,index);
+  pthread_mutex_unlock(&cacheCreationLock);
+  if (!published) { errorID(ASV_ERROR_CACHE_COULD_NOT_CREATE_RESOURCE); return 0; }
 
   return 1;
 }
@@ -629,6 +708,10 @@ if (cache_FindResource(instance,verified_filename,index))
              if (memSize==0)
              {
                warningID(ASV_WARNING_DYNAMIC_REQUEST_RETURNED_NOTHING);
+               //FIX (leak) : mem may be a buffer allocated just for this request ( a per-client page , or since the
+               //shared-page use-after-free fix , a private copy of the shared page ) and the caller never sees it
+               //once we return 0 , so release it here.
+               if (freeMallocIfNeeded(mem,*freeContentAfterUsingIt)) { *freeContentAfterUsingIt=0; }
                return 0;
              }
 
@@ -680,7 +763,10 @@ if (cache_FindResource(instance,verified_filename,index))
            //AmmServer_StringHasSafePath() ) does the real, canonical, symlink-free containment check to close
            //that gap here , where the extra realpath()/stat() cost is paid once instead of every request.
            if ( (PathResolvesWithinDirectory(instance->webserver_root,verified_filename)) &&
-                (cache_AddFile(instance,verified_filename,index,last_modification)) )
+                (cache_AddFile(instance,verified_filename,index,last_modification)) &&
+                //FIX (NULL dereference) : cache_AddFile() can now return an entry another thread created while we
+                //waited for the creation lock , which may be a content-less rule entry. Only serve real content.
+                (cache[*index].content!=0) && (cache[*index].contentSize!=0) )
             {
               *compressionSupported=0;
               *filesize=*cache[*index].contentSize; //We return the filesize after the operation..

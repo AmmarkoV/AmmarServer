@@ -189,6 +189,12 @@ int recalculateHeaderFieldsBasedOnANewBaseAddress(
    transaction->incomingHeader.contentType        =  _recalculatePosition(transaction->incomingHeader.contentType       ,oldBaseAddress ,newBaseAddress);
    transaction->incomingHeader.contentDisposition =  _recalculatePosition(transaction->incomingHeader.contentDisposition,oldBaseAddress ,newBaseAddress);
    transaction->incomingHeader.boundary           =  _recalculatePosition(transaction->incomingHeader.boundary          ,oldBaseAddress ,newBaseAddress);
+   //FIX (use-after-free) : GETrequest also points inside headerRAW ( it is set by AnalyzeHTTPLineRequest() to the
+   //query string right after the resource on the first line ) but it was never rebased here. A POST with a query
+   //string ( e.g. "POST /form?a=1" ) and a body large enough to make growHeader() realloc headerRAW to a new
+   //address left GETrequest pointing into the freed block , and finalizeGETData() then strnlen()'d it and
+   //finalizeGenericGETField() wrote NUL bytes into it ( a heap write into freed memory ).
+   transaction->incomingHeader.GETrequest         =  _recalculatePosition(transaction->incomingHeader.GETrequest        ,oldBaseAddress ,newBaseAddress);
 
 
    unsigned int i=0;

@@ -492,6 +492,31 @@ int ServeClientKeepAliveLoop(struct AmmServer_Instance * instance,struct HTTPTra
   return 1;
 }
 
+/*
+  FIX (remote DoS , thread slot leak) : Every fresh ( non prespawned ) client thread occupies a threads_pool slot and
+  is counted in CLIENT_THREADS_STARTED , SpawnThreadToServeNewClient() refuses new clients once
+  STARTED-STOPPED reaches MAX_CLIENT_THREADS. This bookkeeping used to only be undone at the very end of
+  ServeClientInternal() , so every early exit ( banned IP or failed TLS handshake in
+  ServeClientAfterUnpackingThreadMessage() , setSocketTimeouts() failure ) leaked the slot forever. A few thousand
+  garbage connections to the HTTPS port were enough to make the server refuse every client.
+  All exit paths of a fresh thread now go through this one function.
+*/
+static void releaseFreshThreadSlot(struct AmmServer_Instance * instance , struct HTTPTransaction * transaction)
+{
+  if (transaction->prespawnedThreadFlag) { return; } //If we are running in a prespawned thread it is wrong to count this thread as a *dynamic* one that just stopped !
+
+  //Clear thread id handler and we can gracefully exit..!
+  if (instance->threads_pool[transaction->threadID]==0) { fprintf(stderr,"While exiting thread , thread_pool id[%u] is already zero.. This could be a bug ..\n",transaction->threadID); }
+  instance->threads_pool[transaction->threadID]=0;
+
+  //FIX (race) : Many client threads finish concurrently , a plain ++ loses increments under load which makes
+  //STARTED-STOPPED creep upwards until fresh threads are refused for good , so this has to be atomic.
+  __atomic_fetch_add(&instance->CLIENT_THREADS_STOPPED,1,__ATOMIC_SEQ_CST);
+
+  //This should make the thread release all of its resources (?)
+  pthread_detach(pthread_self());
+}
+
 int ServeClientInternal(struct AmmServer_Instance * instance , struct HTTPTransaction * transaction)
 {
 
@@ -502,6 +527,12 @@ int ServeClientInternal(struct AmmServer_Instance * instance , struct HTTPTransa
    {
     errorID(ASV_ERROR_COULD_NOT_SET_SOCKET_TIMEOUT);
     fprintf(stderr,"This means something weird is going on , skipping everything");
+    //FIX (fd + thread slot leak) : this early exit used to leave the client socket open and the fresh thread slot taken
+    #if USE_OPENSSL
+    ASRV_SSL_ShutdownConnection(transaction);
+    #endif // USE_OPENSSL
+    close(transaction->clientSock);
+    releaseFreshThreadSlot(instance,transaction);
     return 0;
    }
 
@@ -551,22 +582,8 @@ int ServeClientInternal(struct AmmServer_Instance * instance , struct HTTPTransa
 
   //fprintf(stderr,"closed\n");
 
-  if (!transaction->prespawnedThreadFlag)
-   { //If we are running in a prespawned thread it is wrong to count this thread as a *dynamic* one that just stopped !
-     //Clear thread id handler and we can gracefully exit..! ( LOCKLESS OPERATION)
-     if (instance->threads_pool[transaction->threadID]==0) { fprintf(stderr,"While exiting thread , thread_pool id[%u] is already zero.. This could be a bug ..\n",transaction->threadID); }
-     instance->threads_pool[transaction->threadID]=0;
-     ++instance->CLIENT_THREADS_STOPPED;
-
-     //We also only want to stop the thread if itsnot prespawned !
-     //fprintf(stderr,"Exiting Thread\n");
-     //pthread_join(instance->threads_pool[transaction->threadID],0);
-     //pthread_exit(0);
-
-
-     //This should make the thread release all of its resources (?)
-     pthread_detach(pthread_self());
-   }
+  //FIX : shared with the early exit paths , see releaseFreshThreadSlot()
+  releaseFreshThreadSlot(instance,transaction);
 
   return 0;
 }
@@ -628,6 +645,9 @@ void * ServeClientAfterUnpackingThreadMessage(void * ptr)
            (!ASRV_SSL_AcceptConnection(instance,&transaction,transaction.clientSock)) )
       {
           close(transaction.clientSock);
+          //FIX (remote DoS) : banned / failed-handshake connections used to return here without giving back their
+          //fresh thread slot , permanently using up MAX_CLIENT_THREADS. See releaseFreshThreadSlot().
+          releaseFreshThreadSlot(instance,&transaction);
           ASRV_StopSession(instance,&transaction);
           return 0;
       }

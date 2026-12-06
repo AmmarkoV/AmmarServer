@@ -90,6 +90,90 @@ unsigned int sorted_links=0;
 unsigned int allocated_links=0;
 struct URLDB * links=0;
 
+/*
+  FIX (heap overflow / use-after-free) : links[] is grown with realloc() and reordered with qsort() by Add_MyURL()
+  while other server threads are reading it in Get_longURL() , and previously nothing synchronized the two :
+    - only "our_index=loaded_links++" was locked , the capacity check and realloc ran outside the lock , so two
+      concurrent adds at loaded_links==allocated_links-1 both skipped the realloc and the second wrote one past the
+      end of the array ,
+    - a reader could be walking the old array when realloc() freed it , or have its index moved by qsort() and
+      redirect the visitor to somebody else's URL.
+  linksLock is a reader/writer lock : lookups take it shared , Add_MyURL() takes it exclusively for the whole
+  find -> grow -> fill -> resort sequence. The longURL/shortURL strings themselves are never freed , so a pointer
+  to one stays valid after the lock is dropped.
+*/
+pthread_rwlock_t linksLock = PTHREAD_RWLOCK_INITIALIZER;
+
+
+/*
+  FIX (stored XSS) : The long URL is written into <meta http-equiv="refresh" content="0;URL='...'"> and the short
+  name into an <a href> , previously completely unescaped , and the only input filter ( is_an_unsafe_str ) rejected
+  nothing but control bytes. Submitting url=x'"><script>...</script> made every later visitor of that short link
+  run attacker JavaScript on the MyURL origin. We now validate on input ( isAcceptableLongURL / isAcceptableShortURL )
+  AND escape on output ( escapeHTMLAttribute ) , so entries already sitting in an old database file are also safe.
+*/
+static int isAcceptableLongURL(const char * url)
+{
+  //Only real web links , this rules out javascript: , data: , vbscript: and friends
+  if ( (strncmp(url,"http://",7)!=0) && (strncmp(url,"https://",8)!=0) ) { return 0; }
+  const unsigned char * p = (const unsigned char *) url;
+  while (*p!=0)
+  {
+    //Printable ASCII only , no whitespace ( it also corrupts the whitespace separated db file ) and none of the
+    //characters that can break out of an HTML attribute or the quoted URL inside the meta refresh
+    if ( (*p<=0x20) || (*p>=0x7F) ) { return 0; }
+    if ( (*p=='"') || (*p=='\'') || (*p=='<') || (*p=='>') || (*p=='`') || (*p=='\\') ) { return 0; }
+    ++p;
+  }
+  return 1;
+}
+
+static int isAcceptableShortURL(const char * to)
+{
+  //Short names become a path ( /name ) and are echoed back in a link , keep them to a safe alphabet
+  if (to[0]==0) { return 0; }
+  const char * p = to;
+  while (*p!=0)
+  {
+    if ( !( ((*p>='a')&&(*p<='z')) || ((*p>='A')&&(*p<='Z')) || ((*p>='0')&&(*p<='9')) || (*p=='-') || (*p=='_') || (*p=='.') ) ) { return 0; }
+    ++p;
+  }
+  return 1;
+}
+
+//Escape a string so it can be safely placed inside a quoted HTML attribute ( or as HTML text ).
+//Always NUL terminates dst , truncates if dst is too small.
+static void escapeHTMLAttribute(const char * src,char * dst,unsigned int dstSize)
+{
+  if (dstSize==0) { return; }
+  unsigned int o=0;
+  while ( (*src!=0) )
+  {
+    const char * rep = 0;
+    switch (*src)
+    {
+      case '&'  : rep="&amp;";  break;
+      case '<'  : rep="&lt;";   break;
+      case '>'  : rep="&gt;";   break;
+      case '"'  : rep="&quot;"; break;
+      case '\'' : rep="&#39;";  break;
+      case '`'  : rep="&#96;";  break;
+    };
+    if (rep!=0)
+    {
+      unsigned int repLength = strlen(rep);
+      if (o+repLength>=dstSize) { break; }
+      memcpy(dst+o,rep,repLength); o+=repLength;
+    } else
+    {
+      if (o+1>=dstSize) { break; }
+      dst[o++]=*src;
+    }
+    ++src;
+  }
+  dst[o]=0;
+}
+
 
 int is_an_unsafe_str(char * input,unsigned int input_length)
 {
@@ -142,7 +226,8 @@ unsigned int allocateLinksIfNeeded()
       if (newlinks!=0)
          {
             links=newlinks;
-            memset(links+allocated_links,0,LINK_ALLOCATION_STEP);
+            //FIX : this used to clear LINK_ALLOCATION_STEP *bytes* instead of LINK_ALLOCATION_STEP *records*
+            memset(links+allocated_links,0,sizeof(struct URLDB) * LINK_ALLOCATION_STEP);
             allocated_links+=LINK_ALLOCATION_STEP;
             return 1;
          }
@@ -258,12 +343,15 @@ int struct_cmp_urldb_items(const void *a, const void *b)
 char * Get_longURL(char * shortURL)
 {
   int found=0;
+  char * result = default_failed; //If we didnt find one we return the defaul failure url
+  //FIX (use-after-free) : links[] may be realloc()ed / resorted by Add_MyURL() concurrently , see linksLock
+  pthread_rwlock_rdlock(&linksLock);
   //We search for a longURL for this shortURL
   unsigned int i = Find_longURL(shortURL,&found);
-  //If we find a longURL for this shortURL , we return it
-  if (found) {  return links[i].longURL; }
-  //If we didnt find one we return the defaul failure url
-  return default_failed;
+  //If we find a longURL for this shortURL , we return it ( the string itself is never freed , safe after unlocking )
+  if (found) { result = links[i].longURL; }
+  pthread_rwlock_unlock(&linksLock);
+  return result;
 }
 
 
@@ -340,38 +428,43 @@ int ResortDB(char * db_file,struct URLDB * links,unsigned int loaded_links)
 
 unsigned long Add_MyURL(char * longURL,char * shortURL,int saveit)
 {
-  int shortURL_AlreadyExists=0;
-  Find_longURL(shortURL,&shortURL_AlreadyExists);
-  if (shortURL_AlreadyExists) { return 0; }
-
-  if (loaded_links>=MAX_LINKS) { return 0; }
-  allocateLinksIfNeeded();
+  if  ((shortURL==0)||(longURL==0)) { return 0; }
 
   unsigned int long_url_length = strlen(longURL);
   if (long_url_length>=MAX_LONG_URL_SIZE) { return 0; }
   unsigned int sort_url_length = strlen(shortURL);
   if (sort_url_length>=MAX_TO_SIZE) { return 0; }
 
-  pthread_mutex_lock (&db_addIDLock); // LOCK PROTECTED OPERATION -------------------------------------------
-  //it might not seem like it but here we are doing two seperate operations
-  //first we give our_index the loaded_links value , and then we increment loaded_links
-  //of course this is a potential race condition where two threads assign themselves the same link
-  //and we have an empty record after that , solved using a lock protection
-  unsigned int our_index=loaded_links++;
-  pthread_mutex_unlock (&db_addIDLock); // LOCK PROTECTED OPERATION -------------------------------------------
+  //FIX : allocate the strings BEFORE reserving a record , so an allocation failure no longer leaves a half filled
+  //record counted in loaded_links ( and no longer leaks longURL when only the second malloc fails )
+  char * newLongURL  = ( char * ) malloc (sizeof(char) * (long_url_length+1) );  //+1 for null termination
+  char * newShortURL = ( char * ) malloc (sizeof(char) * (sort_url_length+1) );  //+1 for null termination
+  if ( (newLongURL==0) || (newShortURL==0) )
+     { AmmServer_Warning("Could not allocate space for a new string \n "); free(newLongURL); free(newShortURL); return 0; }
+  memcpy(newLongURL,longURL,long_url_length);   newLongURL[long_url_length]=0;  // null terminator :P
+  memcpy(newShortURL,shortURL,sort_url_length); newShortURL[sort_url_length]=0; // null terminator :P
 
-  links[our_index].longURL = ( char * ) malloc (sizeof(char) * (long_url_length+1) );  //+1 for null termination
-  if ( links[our_index].longURL == 0 ) { AmmServer_Warning("Could not allocate space for a new string \n "); return 0; }
-  links[our_index].shortURL = ( char * ) malloc (sizeof(char) * (sort_url_length+1) ); //+1 for null termination
-  if ( links[our_index].shortURL == 0 ) { AmmServer_Warning("Could not allocate space for a new string \n "); return 0; }
+  //FIX (heap overflow / use-after-free) : the whole find -> grow -> fill -> resort sequence is one exclusive
+  //critical section now , see the comment above linksLock
+  pthread_rwlock_wrlock(&linksLock); // LOCK PROTECTED OPERATION -------------------------------------------
 
-  links[our_index].shortURLHash=hashURL(shortURL);
+  int shortURL_AlreadyExists=0;
+  Find_longURL(shortURL,&shortURL_AlreadyExists);
+  if (shortURL_AlreadyExists) { pthread_rwlock_unlock(&linksLock); free(newLongURL); free(newShortURL); return 0; }
 
-  strncpy(links[our_index].longURL,longURL,long_url_length);
-  links[our_index].longURL[long_url_length]=0;  // null terminator :P
+  if (loaded_links>=MAX_LINKS) { pthread_rwlock_unlock(&linksLock); free(newLongURL); free(newShortURL); return 0; }
 
-  strncpy(links[our_index].shortURL,shortURL,sort_url_length);
-  links[our_index].shortURL[sort_url_length]=0;  // null terminator :P
+  //FIX (heap overflow) : the return value was ignored , so a failed realloc ( or hitting MAX_LINKS allocation )
+  //still went on to write links[loaded_links] past the end of the array
+  allocateLinksIfNeeded();
+  if (loaded_links>=allocated_links)
+     { pthread_rwlock_unlock(&linksLock); AmmServer_Warning("Could not grow links array\n"); free(newLongURL); free(newShortURL); return 0; }
+
+  unsigned int our_index=loaded_links;
+  links[our_index].longURL      = newLongURL;
+  links[our_index].shortURL     = newShortURL;
+  links[our_index].shortURLHash = hashURL(newShortURL);
+  ++loaded_links; //Only counted once it is completely filled in
 
   if (saveit) { Append2MyURLDBFile(db_file,longURL,shortURL); }
 
@@ -380,6 +473,7 @@ unsigned long Add_MyURL(char * longURL,char * shortURL,int saveit)
       ResortDB(db_file,links,loaded_links);
   }
 
+  pthread_rwlock_unlock(&linksLock); // LOCK PROTECTED OPERATION -------------------------------------------
   return 1;
 }
 
@@ -564,15 +658,22 @@ void * serve_goto_url_page(struct AmmServer_DynamicRequest  * rqst)
                if ( _GETcpy(rqst,"to",to,MAX_TO_SIZE) )
                 {
                   //Assigning a (short)to to a (long)url
-                  if ( (is_an_unsafe_str(to,strlen(to))) || (is_an_unsafe_str(url,strlen(url)) ) ) //There should be an internal length of the get argument instead of strlen!
+                  //FIX (stored XSS) : besides control bytes , also require a http(s) URL without quote/angle bracket/whitespace
+                  //characters and a short name made of a safe alphabet , see isAcceptableLongURL()/isAcceptableShortURL()
+                  if ( (is_an_unsafe_str(to,strlen(to))) || (is_an_unsafe_str(url,strlen(url)) ) || //There should be an internal length of the get argument instead of strlen!
+                       (!isAcceptableLongURL(url)) || (!isAcceptableShortURL(to)) )
                     {
                       snprintf(rqst->content,rqst->MAXcontentSize,"<html><body>Bad Strings provided..</body></html>");
                     } else
                     {
                       Add_MyURL(url,to,1 /*We want to save it to disk..!*/);
+                      //FIX (reflected XSS) : `to` is already restricted by isAcceptableShortURL() , escape it anyway so this
+                      //output stays safe even if that validation is ever relaxed
+                      char toEscaped[(MAX_TO_SIZE*6)+1]={0};
+                      escapeHTMLAttribute(to,toEscaped,sizeof(toEscaped));
                       snprintf(rqst->content,rqst->MAXcontentSize,"<html><head><title>MyURL has shortened your URL</title></head><body><br><br><center>Your link is ready \
                               <a target=\"_new\" href=\"%s%s\">%s%s</a> \
-                              <br>Go on , make <a href=\"index.html\">another one</a></center></body></html>",service_root_withoutfilename,to,service_root_withoutfilename, to);
+                              <br>Go on , make <a href=\"index.html\">another one</a></center></body></html>",service_root_withoutfilename,toEscaped,service_root_withoutfilename, toEscaped);
                     }
                 } else
                 {
@@ -583,7 +684,14 @@ void * serve_goto_url_page(struct AmmServer_DynamicRequest  * rqst)
          //If only to is set it means we have ourselves somewhere to go to!
          if ( _GETcpy(rqst,"to",to,MAX_TO_SIZE) )
              {
-                snprintf(rqst->content,rqst->MAXcontentSize,"<html><head><meta http-equiv=\"refresh\" content=\"0;URL='%s'\"></head><body></body></html>",Get_longURL(to));
+                //FIX (stored XSS) : the stored long URL used to be printed here verbatim. Entries that predate the input
+                //validation ( or were edited into the db file ) may still be hostile , so only redirect to http(s) URLs
+                //and HTML-escape the URL before putting it inside the attribute.
+                const char * longURL = Get_longURL(to);
+                if (!isAcceptableLongURL(longURL)) { longURL = default_failed; }
+                char longURLEscaped[(MAX_LONG_URL_SIZE*6)+1];
+                escapeHTMLAttribute(longURL,longURLEscaped,sizeof(longURLEscaped));
+                snprintf(rqst->content,rqst->MAXcontentSize,"<html><head><meta http-equiv=\"refresh\" content=\"0;URL='%s'\"></head><body></body></html>",longURLEscaped);
              }
     } else
     {

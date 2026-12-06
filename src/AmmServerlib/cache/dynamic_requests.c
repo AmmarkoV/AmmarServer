@@ -189,6 +189,44 @@ int checkRequestFrequency(
 
 
 
+/*
+  FIX (use-after-free / torn content) : SAME_PAGE_FOR_ALL_CLIENTS resources share ONE buffer
+  ( shared_context->requestContext.content ). content_mutex only protected regenerating it , the buffer itself
+  was returned to SendFile() after the unlock and send() read from it with no lock held. Meanwhile another
+  request could pass the cooldown and run the callback , rewriting that buffer or even realloc()ing it ( which
+  the code below explicitly supports ) , so a slow client got torn content or bytes read from freed memory.
+  We now hand every caller its own private copy , taken while content_mutex is still held , and tell the caller to
+  free() it after sending ( *freeContentAfterUsingIt=1 ). The copy costs one memcpy of the page per request , which
+  is small compared to the send() itself. Must be called with shared_context->content_mutex held.
+*/
+static char * snapshotSharedDynamicContent(
+                                           struct AmmServer_RH_Context * shared_context,
+                                           unsigned long * memSize,
+                                           unsigned char * freeContentAfterUsingIt
+                                          )
+{
+  const char * shared = shared_context->requestContext.content;
+  unsigned long size  = shared_context->requestContext.contentSize;
+  //Never copy past the end of the shared buffer , even if a misbehaving callback reported a larger contentSize
+  if (size > shared_context->requestContext.MAXcontentSize) { size = shared_context->requestContext.MAXcontentSize; }
+
+  if (shared==0) { *memSize=0; return 0; }
+
+  char * copy = (char *) malloc(size+1);
+  if (copy==0)
+   {
+     //Returning the shared pointer here would bring the race back , serving nothing is the safe choice
+     errorID(ASV_ERROR_COULD_NOT_ALLOCATE_MEMORY);
+     *memSize=0;
+     return 0;
+   }
+  memcpy(copy,shared,size);
+  copy[size]=0; //Some callers treat dynamic content as a string
+  *memSize=size;
+  *freeContentAfterUsingIt=1;
+  return copy;
+}
+
 char * dynamicRequest_serveContent
           (
             struct AmmServer_Instance * instance,
@@ -278,7 +316,14 @@ char * dynamicRequest_serveContent
      //concurrent request ; serialize the whole check-then-regenerate-then-read sequence so two threads can never
      //run the user's callback into that buffer at the same time or read it mid-write.
      unsigned char needs_shared_lock = shared_context->needsSamePageForAllClients;
-     if (needs_shared_lock) { pthread_mutex_lock(&shared_context->content_mutex); }
+     if (needs_shared_lock)
+       {
+         pthread_mutex_lock(&shared_context->content_mutex);
+         //FIX (stale pointer) : cacheMemory was read from requestContext.content BEFORE taking the lock , a callback
+         //running in another thread could have realloc()ed it since. Re-read it now that we own the buffer.
+         cacheMemory = shared_context->requestContext.content;
+         if (cacheMemory==0) { pthread_mutex_unlock(&shared_context->content_mutex); return 0; }
+       }
 
      ///--------------------------------------------------------------------
      int requestFrequencyResult = checkRequestFrequency(
@@ -299,7 +344,12 @@ char * dynamicRequest_serveContent
           *compressionSupported=0;
           shared_context->callback_cooldown=1;
           *memSize=shared_context->requestContext.contentSize;
-          if (needs_shared_lock) { pthread_mutex_unlock(&shared_context->content_mutex); }
+          if (needs_shared_lock)
+            {
+              //FIX (use-after-free) : return a private copy , see snapshotSharedDynamicContent()
+              cacheMemory = snapshotSharedDynamicContent(shared_context,memSize,freeContentAfterUsingIt);
+              pthread_mutex_unlock(&shared_context->content_mutex);
+            }
           return cacheMemory;
         break;
         //case TIME_IS_OK_SERVE_FRESH       :
@@ -454,7 +504,13 @@ char * dynamicRequest_serveContent
                       errorID(ASV_ERROR_COULD_NOT_ALLOCATE_MEMORY);
                     }
 
-     if (needs_shared_lock) { pthread_mutex_unlock(&shared_context->content_mutex); }
+     if (needs_shared_lock)
+       {
+         //FIX (use-after-free) : Hand the caller a private copy of the freshly generated shared page , taken while
+         //we still hold content_mutex , instead of the shared buffer itself. See snapshotSharedDynamicContent().
+         cacheMemory = snapshotSharedDynamicContent(shared_context,memSize,freeContentAfterUsingIt);
+         pthread_mutex_unlock(&shared_context->content_mutex);
+       }
    }
  return cacheMemory;
 }
