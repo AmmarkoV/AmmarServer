@@ -32,6 +32,15 @@ int AnalyzePOSTLineRequest(
                           );
 
 /**
+* @brief Parse a Content-Length header value ( for any request method ) into output->ContentLength
+* @ingroup POSTanalysis
+* @param Output HTTPHeader with information , hasContentLength / contentLengthInvalid are updated
+* @param The header value ( after "Content-Length:" ) , not NUL terminated
+* @param Length of the header value
+* @retval 1=A valid Content-Length was stored,0=Invalid or duplicate ( contentLengthInvalid is set ) */
+int ParseContentLengthHeaderValue(struct HTTPHeader * output,const char * value,unsigned int length);
+
+/**
 * @brief Re-analyze an already decoded POST body line by line ( used after dechunking )
 * @ingroup POSTanalysis
 * @param An AmmarServer Instance

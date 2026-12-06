@@ -30,6 +30,13 @@ int ASRV_StartHTTPServer(struct AmmServer_Instance * instance,const char * ip,un
 int ASRV_StopHTTPServer(struct AmmServer_Instance * instance);
 
 /**
+* @brief After ASRV_StopHTTPServer , ask whether detached client threads are still running ( and still using the instance )
+* @ingroup threads
+* @param An AmmarServer Instance
+* @retval 1=Client threads still running , the instance must NOT be freed , 0=No client threads left */
+int AmmServer_StopLeftClientThreadsRunning(struct AmmServer_Instance * instance);
+
+/**
 * @brief Ask if the HTTP server is running
 * @ingroup threads
 * @param An AmmarServer Instance

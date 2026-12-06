@@ -116,6 +116,17 @@ int main(int argc,char *argv[])
    {
      server=AmmServer_StartWithArgs("testservice",argc,argv,"127.0.0.1",8080,0,"public_html/","public_html/templates/");
      if (!server) { return 1; }
+     //Opt-in HTTP Basic authentication ( -basicauth user pass ) so the tests can exercise the Authorization parser ,
+     //which only runs when password protection is on. AmmServer_StartWithArgs ignores arguments it does not know.
+     int a=0;
+     for (a=1; a+2<argc; a++)
+      {
+        if (strcmp(argv[a],"-basicauth")==0)
+         {
+           if (!AmmServer_SetStrSettingValue(server,AMMSET_USERNAME_STR,argv[a+1])) { return 1; }
+           if (!AmmServer_SetStrSettingValue(server,AMMSET_PASSWORD_STR,argv[a+2])) { return 1; }
+         }
+      }
      AmmServer_AddResourceHandler(server,&cookiePage,"/cookie.html",4096,0,&cookie_callback,DIFFERENT_PAGE_FOR_EACH_CLIENT);
      AmmServer_AddResourceHandler(server,&sessionPage,"/session.html",4096,0,&session_callback,DIFFERENT_PAGE_FOR_EACH_CLIENT);
      sessionPage.requestContext.useSessionLifecycle=1;

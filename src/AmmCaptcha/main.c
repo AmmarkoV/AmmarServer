@@ -2,13 +2,38 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/random.h>
 #include "imaging.h"
 #include "img_warp.h"
 
-//Difficulty For Crackers ++ , DDOS Problems ++
-#define RANDOMIZE_AFTER_FAILED_ATTEMPT 1
-//This is "potentially dangerous" for a DDos attack that might constantly invalidate captchaIDs
-//changing the actual IDs for  2/32889 every time
+/*
+  FIX (predictable and replayable captchas) : The answer for a captcha used to be dictionary[captchaID % N] , with
+  captchaID chosen by the client and the dictionary file public. Nothing tied an answer to one challenge : an attacker
+  could request the image for the same ID over and over ( it only changed after an answer attempt ) and OCR the same
+  known word under many distortions , answers could be replayed , the dictionary was re-shuffled with rand() seeded by
+  time(NULL) , and two concurrent correct replies both passed because the check-then-swap was not atomic.
+  Now every image request draws a NEW word with a CSPRNG and stores it server side under that captchaID ( the client
+  side and the AmmCaptcha API stay the same ). AmmCaptcha_isReplyCorrect() consumes the challenge on the FIRST attempt ,
+  right or wrong , under a lock , and challenges expire after CAPTCHA_LIFETIME_SECONDS. The challenge table has a fixed
+  size , so flooding it can only evict other pending challenges , never grow memory.
+*/
+#define CAPTCHA_CHALLENGE_SLOTS   4096
+#define CAPTCHA_LIFETIME_SECONDS  (10*60)
+#define CAPTCHA_MAX_WORD_LENGTH   64
+
+struct captchaChallenge
+{
+  unsigned int captchaID;
+  time_t created;
+  unsigned char active;
+  char word[CAPTCHA_MAX_WORD_LENGTH];
+};
+
+static struct captchaChallenge challenges[CAPTCHA_CHALLENGE_SLOTS];
+static pthread_mutex_t challengesLock = PTHREAD_MUTEX_INITIALIZER;
 
 
 #include "../Hashmap/hashmap.h"
@@ -48,29 +73,82 @@ static int captchaReady()
     return ( (captchaStrings!=0) && (hashMap_GetCurrentNumberOfEntries(captchaStrings)>0) );
 }
 
-unsigned int convertExternalIDToInternal(unsigned int captchaID)
+//Unpredictable random number for choosing words , rand() is seeded with the time and shared with the image effects
+static unsigned int secureRandom()
 {
-    return captchaID % hashMap_GetCurrentNumberOfEntries(captchaStrings);
+  unsigned int value=0;
+  if (getrandom(&value,sizeof(value),0)==(ssize_t) sizeof(value)) { return value; }
+  int fd = open("/dev/urandom",O_RDONLY|O_CLOEXEC);
+  if (fd>=0)
+  {
+    ssize_t got = read(fd,&value,sizeof(value));
+    close(fd);
+    if (got==(ssize_t) sizeof(value)) { return value; }
+  }
+  fprintf(stderr,"AmmCaptcha : no secure randomness available , captchas are weaker\n");
+  return ((unsigned int) rand()<<16) ^ (unsigned int) rand();
 }
 
+static struct captchaChallenge * challengeSlot(unsigned int captchaID)
+{
+  //Spread consecutive IDs over the table ( Knuth multiplicative hash )
+  return &challenges[ (captchaID*2654435761u) % CAPTCHA_CHALLENGE_SLOTS ];
+}
+
+//Issue a new challenge for captchaID ( replacing any previous one ) and copy its word out. Must hold challengesLock.
+static int issueChallengeLocked(unsigned int captchaID,char * wordOut,unsigned int wordOutSize)
+{
+  unsigned int words = hashMap_GetCurrentNumberOfEntries(captchaStrings);
+  if (words==0) { return 0; }
+  //Rejection sampling avoids modulo bias , and words that do not fit our buffer are skipped
+  unsigned int tries=0;
+  for (tries=0; tries<64; tries++)
+  {
+    unsigned int r = secureRandom();
+    if (r >= (0xFFFFFFFFu - (0xFFFFFFFFu % words))) { continue; }
+    const char * word = hashMap_GetKeyAtIndex(captchaStrings,r % words);
+    if ( (word==0) || (word[0]==0) || (strlen(word)>=CAPTCHA_MAX_WORD_LENGTH) ) { continue; }
+
+    struct captchaChallenge * c = challengeSlot(captchaID);
+    c->captchaID = captchaID;
+    c->created   = time(0);
+    c->active    = 1;
+    snprintf(c->word,sizeof(c->word),"%s",word);
+    snprintf(wordOut,wordOutSize,"%s",word);
+    return 1;
+  }
+  return 0;
+}
 
 int AmmCaptcha_isReplyCorrect(unsigned int captchaID, char * reply)
 {
    if ( (!captchaReady()) || (reply==0) ) { return 0; } //Fail closed , an uninitialized captcha accepts no replies
-   if ( strcmp(reply,hashMap_GetKeyAtIndex(captchaStrings,convertExternalIDToInternal(captchaID))) == 0 )
+
+   int correct=0;
+   pthread_mutex_lock(&challengesLock);
+   struct captchaChallenge * c = challengeSlot(captchaID);
+   if ( (c->active) && (c->captchaID==captchaID) )
    {
-     //We have a winner!! , Lets make this captchaID invalid!
-     unsigned int randomString = rand()%hashMap_GetCurrentNumberOfEntries(captchaStrings);
-     hashmap_SwapRecords(captchaStrings,convertExternalIDToInternal(captchaID),randomString);
-     return 1;
+     //FIX : One attempt per challenge , right or wrong , consumed atomically so a correct answer can not be replayed
+     //and two concurrent requests can not both pass. An expired challenge is never accepted.
+     c->active=0;
+     if ( (time(0)-c->created) <= CAPTCHA_LIFETIME_SECONDS ) { correct = (strcmp(reply,c->word)==0); }
+     memset(c->word,0,sizeof(c->word));
    }
+   pthread_mutex_unlock(&challengesLock);
 
-   #if RANDOMIZE_AFTER_FAILED_ATTEMPT
-     unsigned int randomString = rand()%hashMap_GetCurrentNumberOfEntries(captchaStrings);
-     hashmap_SwapRecords(captchaStrings,convertExternalIDToInternal(captchaID),randomString);
-   #endif // RANDOMIZE_AFTER_FAILED_ATTEMPT
+   return correct;
+}
 
-   return 0;
+//Only for the regression tests ( deliberately not in AmmCaptcha.h ) : the pending answer for a captchaID
+int AmmCaptcha_answerForTesting(unsigned int captchaID,char * answer,unsigned int answerSize)
+{
+   int found=0;
+   pthread_mutex_lock(&challengesLock);
+   struct captchaChallenge * c = challengeSlot(captchaID);
+   if ( (c->active) && (c->captchaID==captchaID) ) { snprintf(answer,answerSize,"%s",c->word); found=1; }
+   pthread_mutex_unlock(&challengesLock);
+   return found;
 }
 
 int AmmCaptcha_getCaptchaFrame(unsigned int captchaID, char *mem,unsigned long * mem_size)
@@ -78,9 +156,18 @@ int AmmCaptcha_getCaptchaFrame(unsigned int captchaID, char *mem,unsigned long *
   int success=0;
   if ( (!captchaReady()) || (mem==0) || (mem_size==0) ) { return 0; }
   //fprintf(stderr,"AmmCaptcha_getCaptchaFrame.. ");
+  //FIX : every image request issues a fresh random word for this captchaID , so the same word is never rendered twice
+  //( repeated renders of one word under different distortions make OCR easy ) , see the top of this file
+  char word[CAPTCHA_MAX_WORD_LENGTH]={0};
+  pthread_mutex_lock(&challengesLock);
+  int issued = issueChallengeLocked(captchaID,word,sizeof(word));
+  pthread_mutex_unlock(&challengesLock);
+  if (!issued) { return 0; }
+
   struct Image * captcha = AmmCaptcha_createImage(300,70,3);
+  if (captcha==0) { return 0; }
   //fprintf(stderr," RenderString");
-  if ( RenderString(captcha,&fontRAW, 0 + rand()%200 ,  rand()%40, hashMap_GetKeyAtIndex(captchaStrings,convertExternalIDToInternal(captchaID))) )
+  if ( RenderString(captcha,&fontRAW, 0 + rand()%200 ,  rand()%40, word) )
   {
    //fprintf(stderr,"Applying Swirl..");
    //Apply Swirling effect!
@@ -211,6 +298,11 @@ int AmmCaptcha_initialize(char * font,char * dictFilename)
 
 int AmmCaptcha_destroy()
 {
+  //FIX : pending challenges belong to the dictionary that is going away
+  pthread_mutex_lock(&challengesLock);
+  memset(challenges,0,sizeof(challenges));
+  pthread_mutex_unlock(&challengesLock);
+
   hashMap_Destroy(captchaStrings);
   captchaStrings=0; //Later calls see "not initialized" instead of a freed hashmap
 

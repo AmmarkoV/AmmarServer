@@ -67,6 +67,10 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "epollAPIServer.h"
 #include "uringAPIServer.h"
 
+//FIX : value the server thread leaves in PassToHTTPThread::keep_var_on_stack when socket()/bind()/listen() failed
+//( 1 = parent waiting , 2 = started fine , see threadInitHelper.h )
+#define SERVER_THREAD_FAILED_TO_START 3
+
 int ThreadedHTTPServerIsRunning(struct AmmServer_Instance * instance)
 {
   if (instance==0) { return 0; } //We can't be running not even the instance is allocated..
@@ -356,7 +360,14 @@ void * MainThreadedHTTPServerThread (void * ptr)
 
 
   int serversock = socket(AF_INET, SOCK_STREAM, 0);
-    if ( serversock < 0 ) { errorID(ASV_ERROR_FAILED_TO_SOCKET); instance->server_running=0; context->keep_var_on_stack=2;  return 0; }
+    if ( serversock < 0 )
+       {
+         errorID(ASV_ERROR_FAILED_TO_SOCKET);
+         instance->server_running=0;
+         instance->stop_server=2;
+         context->keep_var_on_stack=SERVER_THREAD_FAILED_TO_START; //FIX : tell the parent we failed , see StartThreadedHTTPServer()
+         return 0;
+       }
   instance->serversock = serversock;
 
   bzero(&server,serverlen);
@@ -381,11 +392,13 @@ void * MainThreadedHTTPServerThread (void * ptr)
                                             server.sin_addr.s_addr = inet_addr(bindingIP);
                                           }
 
-  #if WORKAROUND_REALLOCATION_R_X86_64_PC32_GCC_ERROR
-    signalChildFinishedWithParentMessageLocal(&context->keep_var_on_stack); //If we were not able to bind we still signal that we got the message so that parent thread can continue
-  #else
-   signalChildFinishedWithParentMessage(&context->keep_var_on_stack); //If we were not able to bind we still signal that we got the message so that parent thread can continue
-  #endif // WORKAROUND_REALLOCATION_GCC_ERROR
+  /*
+    FIX (failed bind reported as a successful start) : The parent used to be signalled right here , BEFORE bind() ,
+    so StartThreadedHTTPServer() returned success and AmmServer_Start() handed back a "valid" instance even when the
+    port was taken. Everything this thread needs from the parent's stack ( port , ip ) has already been copied into
+    locals above , so the parent is now only signalled once bind() and listen() have succeeded , or with
+    SERVER_THREAD_FAILED_TO_START when they did not.
+  */
 
 
   //We bind to our port..!
@@ -430,7 +443,12 @@ void * MainThreadedHTTPServerThread (void * ptr)
               { errorID(ASV_ERROR_BINDING_ROOTUID_MASTER_PORT);                  } else
               { errorID(ASV_ERROR_BINDING_MASTER_PORT);                          }
       close(serversock);
+      //FIX : do not leave a closed descriptor number behind , StopThreadedHTTPServer() used to shutdown() it later ,
+      //by which time the same number could belong to an unrelated file or socket
+      instance->serversock=-1;
       instance->server_running=0;
+      instance->stop_server=2;
+      context->keep_var_on_stack=SERVER_THREAD_FAILED_TO_START; //FIX : tell the parent we failed , see above
       return 0;
     }
   // -------------------------------------------------------------------------------------------------------------
@@ -444,9 +462,21 @@ void * MainThreadedHTTPServerThread (void * ptr)
          {
            errorID(ASV_ERROR_FAILED_TO_LISTEN);
            close(serversock);
+           instance->serversock=-1; //FIX : see the bind failure above
            instance->server_running=0;
+           instance->stop_server=2;
+           context->keep_var_on_stack=SERVER_THREAD_FAILED_TO_START; //FIX : tell the parent we failed
            return 0;
          }
+
+  //FIX : Only now that the socket is bound and listening do we let the parent continue ( and report success ).
+  //The parent's context is not touched after this point.
+  #if WORKAROUND_REALLOCATION_R_X86_64_PC32_GCC_ERROR
+    signalChildFinishedWithParentMessageLocal(&context->keep_var_on_stack);
+  #else
+   signalChildFinishedWithParentMessage(&context->keep_var_on_stack);
+  #endif // WORKAROUND_REALLOCATION_GCC_ERROR
+  context=0;
 
   int serversock_flags = fcntl(serversock,F_GETFL,0);
   fcntl(serversock,F_SETFL,serversock_flags|O_NONBLOCK);
@@ -531,6 +561,7 @@ void * MainThreadedHTTPServerThread (void * ptr)
   instance->stop_server=2;
 
   warningID(ASV_WARNING_SERVER_STOPPED);
+  instance->serversock=-1; //FIX : the descriptor number is about to be reused by the OS , see StopThreadedHTTPServer()
   close(serversock);
   //pthread_exit(0);
 
@@ -615,6 +646,18 @@ int StartThreadedHTTPServer(struct AmmServer_Instance * instance,const char * ip
    //We flip the retres
    if (retres!=0) retres = 0; else retres = 1;
 
+   //FIX (failed bind reported as a successful start) : the server thread now reports whether socket()/bind()/listen()
+   //worked , previously AmmServer_Start() returned a "running" instance with nothing listening when the port was taken.
+   if ( (retres) && (context.keep_var_on_stack==SERVER_THREAD_FAILED_TO_START) )
+     {
+       AmmServer_Error("The server thread could not bind/listen on %s:%u\n",(ip!=0)?ip:"0.0.0.0",port);
+       pthread_join(instance->server_thread_id,0);
+       instance->server_thread_id=0;
+       instance->server_running=0;
+       ServerThreads_DropRootUID(); //Never keep root privileges around , not even on the way out
+       return 0;
+     }
+
    //The HTTP socket is now bound (thread signalled us). While we still have root, bind the HTTPS socket too.
    #if USE_OPENSSL
    if (instance->sslAvailable && instance->settings.HTTPS_PORT > 0)
@@ -646,7 +689,8 @@ int StopThreadedHTTPServer(struct AmmServer_Instance * instance)
   {
    fprintf(stderr,"Force closing bind socket... ");
    //close(instance->serversock);
-   shutdown(instance->serversock,SHUT_RDWR);
+   //FIX : serversock is -1 when the server thread never got a socket or already closed it on a bind/listen failure
+   if (instance->serversock>=0) { shutdown(instance->serversock,SHUT_RDWR); }
    #if USE_OPENSSL
    if (instance->sslserversock >= 0) { shutdown(instance->sslserversock,SHUT_RDWR); }
    #endif // USE_OPENSSL
@@ -663,6 +707,23 @@ int StopThreadedHTTPServer(struct AmmServer_Instance * instance)
   instance->stop_server=2;
   fprintf(stderr," .. server stopped \n");
 
+  /*
+    FIX (use of destroyed mutexes / leaked connections on shutdown) : The prespawned threads' mutexes and condition
+    variables used to be destroyed BEFORE the accept-epoll thread was joined , but that thread can still be inside
+    epoll_wait() for up to a second and then dispatch up to MAX_EPOLL_EVENTS_PER_WAIT accepted connections , each one
+    locking a prespawned slot's mutex ( destroyed : undefined behaviour ) and possibly handing its socket to a worker
+    that had already exited ( never served , never closed ). Join the epoll thread FIRST so nothing can hand out work
+    anymore , then join the workers , close any socket that was handed to a worker that exited before serving it , and
+    only then destroy their synchronization primitives.
+  */
+  if (instance->accept_epoll_fd>=0)
+    {
+      pthread_join(instance->accept_epoll_thread_id,0); // notices stop_server within its 1s epoll_wait timeout
+      close(instance->accept_epoll_fd);
+      instance->accept_epoll_fd=-1;
+    }
+  pendingAccept_CloseAll(instance);
+
   if ( (instance->prespawned_pool!=0) && (MAX_CLIENT_PRESPAWNED_THREADS>0) )
     {
       struct PreSpawnedThread * prespawned_pool = (struct PreSpawnedThread *) instance->prespawned_pool;
@@ -673,33 +734,58 @@ int StopThreadedHTTPServer(struct AmmServer_Instance * instance)
           if (prespawned_data->thread_id!=0)
             {
               pthread_join(prespawned_data->thread_id,0);
+              prespawned_data->thread_id=0;
+            }
+          //busy is cleared by the worker once it has served a connection , still set after the worker exited means
+          //the connection was handed over but never picked up
+          if (prespawned_data->busy)
+            {
+              close(prespawned_data->clientsock);
+              prespawned_data->busy=0;
             }
           pthread_mutex_destroy(&prespawned_data->operation_mutex);
           pthread_cond_destroy(&prespawned_data->condition_var);
         }
     }
 
-  if (instance->accept_epoll_fd>=0)
-    {
-      pthread_join(instance->accept_epoll_thread_id,0); // notices stop_server within its 1s epoll_wait timeout
-      close(instance->accept_epoll_fd);
-      instance->accept_epoll_fd=-1;
-    }
-  pendingAccept_CloseAll(instance);
-
-  //Client threads are detached and still hold the instance , give the ones in the middle of a request a
-  //moment to finish before the caller frees it.
+  /*
+    FIX (use-after-free on shutdown) : Fresh client threads are detached and still use the instance , its cache , session
+    list and client list. They used to get a fixed 2 seconds , after which AmmServer_Stop() freed all of that anyway ,
+    while a client could still be inside recv()/send() for up to the socket timeouts. Since the server thread is gone
+    server_running is 0 , so every keep-alive loop ends after its current request , and recv()/send() return within the
+    configured socket timeouts. Wait for that long ( plus a margin ). If threads are STILL running after that ,
+    AmmServer_Stop() sees AmmServer_StopLeftClientThreadsRunning() and deliberately leaks the instance instead of
+    freeing memory that is still in use : a leak at shutdown is harmless , a use-after-free is not.
+  */
+  int longestTimeout = (varSocketTimeoutREAD_seconds>varSocketTimeoutWRITE_seconds) ? varSocketTimeoutREAD_seconds : varSocketTimeoutWRITE_seconds;
+  if (longestTimeout<0) { longestTimeout=0; }
+  unsigned int maxWaitIterations = (unsigned int) (longestTimeout+2) * 100; //10ms each
   unsigned int waited=0;
-  while ( (instance->CLIENT_THREADS_STARTED!=instance->CLIENT_THREADS_STOPPED) && (waited<200) )
+  while ( (AmmServer_StopLeftClientThreadsRunning(instance)) && (waited<maxWaitIterations) )
     {
       usleep(10000);
       ++waited;
+    }
+
+  if (AmmServer_StopLeftClientThreadsRunning(instance))
+    {
+      AmmServer_Error("%u client threads are still running after waiting %u seconds , their memory will not be freed\n",
+                      __atomic_load_n(&instance->CLIENT_THREADS_STARTED,__ATOMIC_SEQ_CST)-__atomic_load_n(&instance->CLIENT_THREADS_STOPPED,__ATOMIC_SEQ_CST),
+                      maxWaitIterations/100);
+      return 0;
     }
 
   clientList_close(instance->clientList);
   instance->clientList=0;
 
   return (instance->stop_server==2);
+}
+
+//FIX : see StopThreadedHTTPServer() , 1 if fresh client threads that still use the instance are running
+int AmmServer_StopLeftClientThreadsRunning(struct AmmServer_Instance * instance)
+{
+  return ( __atomic_load_n(&instance->CLIENT_THREADS_STARTED,__ATOMIC_SEQ_CST) !=
+           __atomic_load_n(&instance->CLIENT_THREADS_STOPPED,__ATOMIC_SEQ_CST) );
 }
 
 

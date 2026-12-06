@@ -4,7 +4,8 @@
 #include "userAccounts.h"
 #include "../AmmServerlib/AmmServerlib.h"
 
-//Resolves the "s" session param ( tried as GET then POST , matching the sessionID-in-URL idiom the existing
+//Resolves the "s" session param ( POST only : it used to also be read from the URL , where the token leaked into logs
+//and Referer headers , matching the sessionID-in-URL idiom the existing
 //Services that use UserAccounts ( Social, ShareTex ) were built around, back when AmmServerlib had no way to
 //set a cookie ). Returns 1 on success , 0 if there is no session param or it doesn't resolve to a user.
 //New code should prefer AmmServer_Login()/AmmServer_CurrentUsername() below instead - real cookie-based

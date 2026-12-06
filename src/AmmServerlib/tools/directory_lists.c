@@ -8,6 +8,8 @@
 #include "http_tools.h"
 #include <sys/stat.h>
 #include <errno.h>
+#include <time.h>
+#include "../AmmServerlib.h"
 
 //Multi line html things break code style so to keep things clean they are included as html files :)
 char * starting =
@@ -18,203 +20,181 @@ char * ending =
  #include "../templates/include/directoryListEnd.html"
 ;
 
-char * path_cat (const char *str1, char *str2)
+/*
+  FIX (stored XSS / information disclosure) : GenerateDirectoryPage() used to paste file names ( dp->d_name ) and the
+  client supplied path straight into <a href="..."> and the page text. A file called
+  `"><script>...</script>` in any listed directory ( e.g. an upload folder ) gave stored XSS on the server's origin.
+  It also opened the requested directory without checking where it really is , so directory symlinks inside the web
+  root ( public_html/SHARED , svn , ... ) had the contents of directories OUTSIDE the root listed , even though
+  downloading those files is refused.
+  The page is now built with explicit length bookkeeping ( the old strncat()/mem_remaining arithmetic could
+  underflow ) : link targets are percent-encoded , visible names are HTML-escaped , the listed directory must resolve
+  inside the web root and entries that resolve outside of it ( symlinks ) are hidden.
+*/
+struct DirectoryListBuffer
 {
-size_t str1_len = strlen(str1);
-size_t str2_len = strlen(str2);
-char *result;
-result = malloc((str1_len+str2_len+1)*sizeof *result);
-if (result==0) { return 0; }
-strcpy (result,str1);
-unsigned int i,j;
-for(i=str1_len, j=0; ((i<(str1_len+str2_len)) && (j<str2_len));i++, j++) {
-result[i]=str2[j];
-}
-result[str1_len+str2_len]=0;
-return result;
-}
+  char * memory;
+  unsigned long used;      //bytes written , not counting the NUL
+  unsigned long allocated; //bytes allocated , always > used
+};
 
-char * GenerateDirectoryPage(char * system_path,char * client_path,unsigned long * memoryUsed)
+//Append length bytes , growing the buffer as needed , returns 0 if MAX_DIRECTORY_LIST_RESPONSE_BODY would be exceeded
+static int dirList_Append(struct DirectoryListBuffer * b,const char * data,unsigned long length)
 {
-if (!ENABLE_DIRECTORY_LISTING) { return 0; }
-fprintf(stderr,GREEN "Generating directory list page for directory %s \n" NORMAL,system_path);
-
-*memoryUsed=INITIAL_DIRECTORY_LIST_RESPONSE_BODY+1;
-unsigned long memoryAllocationSize = sizeof(char) * ( *memoryUsed );
-char * memory=(char*) malloc( memoryAllocationSize+1 );
-if (memory==0) { errorID(ASV_ERROR_COULD_NOT_ALLOCATE_MEMORY); return 0; }
-
-unsigned int mem_remaining=*memoryUsed;
-
-strncpy(memory,starting,mem_remaining);
-mem_remaining-=strlen(starting);
-
-#define tag_pre_image "<tr><td><img src=\"/"
-unsigned int tag_pre_image_size=strlen(tag_pre_image);
-#define tag_after_image "\">"
-unsigned int tag_after_image_size=strlen(tag_after_image);
-// Image Filename
-char image_file[MAX_FILE_PATH]={0};
-// Image Filename //class=\"link\"
-char * tag_pre_link="</td><td ><a href=\"";
-unsigned int tag_pre_link_size=strlen(tag_pre_link);
-char * tag_after_link="\">"; // target=\"_new\"
-unsigned int tag_after_link_size=strlen(tag_after_link);
- // Filename
-char * tag_after_filename="</a></td>\n";
-unsigned int tag_after_filename_size=strlen(tag_after_filename);
-
-
-char * tag_pre_filesize="</td><td>";
-unsigned int tag_pre_filesize_size=strlen(tag_pre_filesize);
-
-char * tag_after_filesize="</td>\n";
-unsigned int tag_after_filesize_size=strlen(tag_after_filesize);
-
-char * tag_pre_date="</td><td>";
-unsigned int tag_pre_date_size=strlen(tag_pre_date);
-
-char * tag_after_date="</td></tr>\n";
-unsigned int tag_after_date_size=strlen(tag_after_date);
-
-struct stat st;
-struct dirent *dp={0};
-// enter existing path to directory below
-DIR *dir = opendir(system_path);
-if (dir==0) { safeFree(memory,memoryAllocationSize); return 0; }
-while ((dp=readdir(dir)) != 0)
+  if (b->used+length+1>b->allocated)
   {
-    //TODO: remove // from requests.. of dp->d_name is like /filename.ext
-    char *tmp = path_cat(client_path, dp->d_name);
+    unsigned long wanted = b->allocated;
+    while (b->used+length+1>wanted) { wanted+=GROWSTEP_DIRECTORY_LIST_RESPONSE_BODY; }
+    if (wanted>MAX_DIRECTORY_LIST_RESPONSE_BODY) { return 0; }
+    char * moreMemory = (char*) realloc(b->memory,wanted);
+    if (moreMemory==0) { return 0; }
+    b->memory=moreMemory;
+    b->allocated=wanted;
+  }
+  memcpy(b->memory+b->used,data,length);
+  b->used+=length;
+  b->memory[b->used]=0;
+  return 1;
+}
 
-    if (tmp==0) { fprintf(stderr,"Could not allocate a path for a directory entry\n"); }
-     else
-    if ( (strcmp(dp->d_name,".")!=0) && (strcmp(dp->d_name,"..")!=0) )
-    {
-     if (
-           (strlen(dp->d_name)>0) &&
-           (dp->d_name[0]=='.')
-        )
-     { fprintf(stderr,YELLOW "Hidding hidden file %s from directory list\n" NORMAL,dp->d_name); }
-       else
+static int dirList_AppendString(struct DirectoryListBuffer * b,const char * data)
+{
+  return dirList_Append(b,data,strlen(data));
+}
+
+//Visible text : HTML-escape it
+static int dirList_AppendHTMLEscaped(struct DirectoryListBuffer * b,const char * data)
+{
+  char escaped[(MAX_FILE_PATH*6)+1];
+  AmmServer_HTMLEscape(data,escaped,sizeof(escaped));
+  return dirList_AppendString(b,escaped);
+}
+
+//Link target : percent-encode everything but unreserved characters and '/' , the result is also HTML attribute safe
+static int dirList_AppendURLEncodedPath(struct DirectoryListBuffer * b,const char * path)
+{
+  static const char hex[]="0123456789ABCDEF";
+  char encoded[(MAX_FILE_PATH*3)+1];
+  unsigned int o=0;
+  const unsigned char * p = (const unsigned char *) path;
+  while ( (*p!=0) && (o+3<sizeof(encoded)) )
+  {
+    if ( ((*p>='a')&&(*p<='z')) || ((*p>='A')&&(*p<='Z')) || ((*p>='0')&&(*p<='9')) ||
+         (*p=='-') || (*p=='.') || (*p=='_') || (*p=='~') || (*p=='/') )
+         { encoded[o++]=(char) *p; } else
+         {
+           encoded[o++]='%';
+           encoded[o++]=hex[(*p)>>4];
+           encoded[o++]=hex[(*p)&0x0F];
+         }
+    ++p;
+  }
+  encoded[o]=0;
+  return dirList_AppendString(b,encoded);
+}
+
+char * GenerateDirectoryPage(const char * webserver_root,char * system_path,char * client_path,unsigned long * memoryUsed)
+{
+ if (!ENABLE_DIRECTORY_LISTING) { return 0; }
+ fprintf(stderr,GREEN "Generating directory list page for directory %s \n" NORMAL,system_path);
+
+ //FIX : The directory itself has to really be inside the web root , not reached through a symlink pointing elsewhere
+ if (!PathResolvesWithinDirectory(webserver_root,system_path))
+ {
+   AmmServer_Warning("Refusing to list directory %s , it resolves outside of the web root\n",system_path);
+   return 0;
+ }
+
+ struct DirectoryListBuffer b={0};
+ b.allocated = INITIAL_DIRECTORY_LIST_RESPONSE_BODY+1;
+ b.memory = (char*) malloc(b.allocated);
+ if (b.memory==0) { errorID(ASV_ERROR_COULD_NOT_ALLOCATE_MEMORY); return 0; }
+ b.memory[0]=0;
+
+ DIR *dir = opendir(system_path);
+ if (dir==0) { free(b.memory); return 0; }
+
+ dirList_AppendString(&b,starting);
+
+ //Every link is client_path + name , make sure there is exactly one '/' between them
+ unsigned int clientPathLength = strlen(client_path);
+ const char * separator = ( (clientPathLength>0) && (client_path[clientPathLength-1]=='/') ) ? "" : "/";
+
+ int outOfMemory=0;
+ struct dirent *dp=0;
+ while ( (!outOfMemory) && ((dp=readdir(dir)) != 0) )
+  {
+    if ( (strcmp(dp->d_name,".")==0) || (strcmp(dp->d_name,"..")==0) ) { continue; }
+    if (dp->d_name[0]=='.') { fprintf(stderr,YELLOW "Hidding hidden file %s from directory list\n" NORMAL,dp->d_name); continue; }
+
+    char fullpath[(MAX_FILE_PATH*2)+2];
+    if (snprintf(fullpath,sizeof(fullpath),"%s/%s",system_path,dp->d_name)>=(int) sizeof(fullpath)) { continue; }
+
+    //FIX : hide entries ( symlinks ) that lead outside of the web root , their size/date/names are not ours to show
+    if (!PathResolvesWithinDirectory(webserver_root,fullpath)) { continue; }
+
+    char linkTarget[(MAX_FILE_PATH*2)+2];
+    if (snprintf(linkTarget,sizeof(linkTarget),"%s%s%s",client_path,separator,dp->d_name)>=(int) sizeof(linkTarget)) { continue; }
+
+    char image_file[MAX_FILE_PATH]={0};
+    GetExtensionImage(dp->d_name,image_file,MAX_FILE_PATH);
+
+    char sizeStr[64]={0};
+    char dateStr[64]={0};
+    struct stat st;
+    if (stat(fullpath,&st)==0)
      {
-     //If we reached our memory limit we'll just stop serving and return what we already have with an error message in the end..
-     if (*memoryUsed>=MAX_DIRECTORY_LIST_RESPONSE_BODY)
-     {
-        closedir(dir);
-        strncat(memory,"</table><hr><h2>Error, reached memory limit</h2></body></html>",mem_remaining);
-        *memoryUsed=strlen(memory);
-        if (tmp!=0) { free(tmp); }
-        return memory;
-     }
-       else
-     // If we haven't reached the limit just check if we have enough memory for line , if we don't , reallocate a bigger chunk
-     if (mem_remaining < GROWSTEP_DIRECTORY_LIST_RESPONSE_BODY)
-     {
-        char * moreMemory= (char*) realloc (memory, sizeof(char) * ( *memoryUsed + GROWSTEP_DIRECTORY_LIST_RESPONSE_BODY ) );
-        if (moreMemory==0)
-             {
-               closedir(dir);
-               strncat(memory,"</table><hr><h2>Error,  could not reallocate memory</h2></body></html>",mem_remaining);
-               *memoryUsed=strlen(memory);
-               if (tmp!=0) { free(tmp); }
-               return memory;
-             } else
-             {
-               memory = moreMemory;
-               *memoryUsed += GROWSTEP_DIRECTORY_LIST_RESPONSE_BODY;
-               mem_remaining+= GROWSTEP_DIRECTORY_LIST_RESPONSE_BODY;
-             }
-
-     }
-
-     //We should have enough memory to keep filling buffer
-
-     //<img src=\"
-     strncat(memory,tag_pre_image,mem_remaining);
-     mem_remaining-=tag_pre_image_size;
-
-     //Image Filename
-     GetExtensionImage(dp->d_name,image_file,MAX_FILE_PATH);
-     strncat(memory,TemplatesInternalURI,mem_remaining);
-     mem_remaining-=strlen(TemplatesInternalURI);
-
-     strncat(memory,image_file,mem_remaining);
-     mem_remaining-=strlen(image_file);
-
-     // \ ">
-     strncat(memory,tag_after_image,mem_remaining);
-     mem_remaining-=tag_after_image_size;
-
-     // <a href=\"
-     strncat(memory,tag_pre_link,mem_remaining);
-     mem_remaining-=tag_pre_link_size;
-
-     // Filename
-     strncat(memory,tmp,mem_remaining);
-     mem_remaining-=strlen(tmp);
-
-     // \ "></a>
-     strncat(memory,tag_after_link,mem_remaining);
-     mem_remaining-=tag_after_link_size;
-
-     // User Filename
-     strncat(memory,dp->d_name,mem_remaining);
-     mem_remaining-=strlen(dp->d_name);
-
-     // Now lets try to get filesize and modification date using stat.h
-     char * fullpath = path_cat(system_path,dp->d_name);
-     if (fullpath!=0 )
-     {
-      if ( stat(fullpath, &st) == 0 )
-      {
-       strncat(memory," ",mem_remaining);
-       mem_remaining-=1;
-       char sizeStr[128]={0};
-       snprintf(sizeStr,128,"%li",st.st_size);
-
-       //Append FileSize information
-       strncat(memory,tag_pre_filesize,mem_remaining);
-       mem_remaining-=tag_pre_filesize_size;
-       strncat(memory,sizeStr,mem_remaining);
-       mem_remaining-=strlen(sizeStr);
-       strncat(memory,tag_after_filesize,mem_remaining);
-       mem_remaining-=tag_after_filesize_size;
-
-       //Append Modification Date information
-       strncat(memory,tag_pre_date,mem_remaining);
-       mem_remaining-=tag_pre_date_size;
-       strftime(sizeStr, 128, "%Y-%m-%d %H:%M:%S", localtime(&st.st_mtime ) );
-       strncat(memory,sizeStr,mem_remaining);
-       mem_remaining-=strlen(sizeStr);
-       strncat(memory,tag_after_date,mem_remaining);
-       mem_remaining-=tag_after_date_size;
-
+       snprintf(sizeStr,sizeof(sizeStr),"%lld",(long long) st.st_size);
+       //FIX : localtime() is not thread safe ( this runs on every serving thread ) and can return NULL
+       struct tm modificationTime;
+       if (localtime_r(&st.st_mtime,&modificationTime)!=0)
+          { strftime(dateStr,sizeof(dateStr),"%Y-%m-%d %H:%M:%S",&modificationTime); }
      } else
      {
        fprintf(stderr,"Error stating file %s -> %s\n",fullpath,strerror(errno));
      }
-      free(fullpath);
-      fullpath=0;
-     }
-     //---------------------------------
 
-     strncat(memory,tag_after_filename,mem_remaining);
-     mem_remaining-=tag_after_filename_size;
+    //Remember where this row starts so a row that does not fit can be removed again
+    unsigned long rowStart = b.used;
+    int ok = 1;
+    ok = ok && dirList_AppendString(&b,"<tr><td><img src=\"/");
+    ok = ok && dirList_AppendURLEncodedPath(&b,TemplatesInternalURI);
+    ok = ok && dirList_AppendURLEncodedPath(&b,image_file);
+    ok = ok && dirList_AppendString(&b,"\"></td><td><a href=\"");
+    ok = ok && dirList_AppendURLEncodedPath(&b,linkTarget);
+    ok = ok && dirList_AppendString(&b,"\">");
+    ok = ok && dirList_AppendHTMLEscaped(&b,dp->d_name);
+    ok = ok && dirList_AppendString(&b,"</a></td><td>");
+    ok = ok && dirList_AppendString(&b,sizeStr);
+    ok = ok && dirList_AppendString(&b,"</td><td>");
+    ok = ok && dirList_AppendString(&b,dateStr);
+    ok = ok && dirList_AppendString(&b,"</td></tr>\n");
+    if (!ok)
+    {
+      b.used=rowStart;
+      b.memory[b.used]=0;
+      outOfMemory=1;
     }
-
-    }
-
-    if (tmp!=0 ) { free(tmp); tmp=0; }
-
-   }
-
-  char lastPart[1024]={0};
-  snprintf(lastPart,1024,ending,TemplatesInternalURI,TemplatesInternalURI);
-  strncat(memory,lastPart,mem_remaining);
-
-  *memoryUsed=strlen(memory);
-
+  }
  closedir(dir);
- return memory;
+
+ if (outOfMemory)
+ {
+   //The buffer was allocated with room to spare for this message only if the last growth succeeded , so make room
+   //for it by giving up a little of the listing if we have to
+   const char * limitMessage = "</table><hr><h2>Error, reached memory limit</h2></body></html>";
+   unsigned long limitMessageLength = strlen(limitMessage);
+   if (b.used+limitMessageLength+1>b.allocated) { b.used = (b.allocated>limitMessageLength+1) ? b.allocated-limitMessageLength-1 : 0; }
+   memcpy(b.memory+b.used,limitMessage,limitMessageLength+1);
+   b.used+=limitMessageLength;
+   *memoryUsed=b.used;
+   return b.memory;
+ }
+
+ char lastPart[1024]={0};
+ snprintf(lastPart,1024,ending,TemplatesInternalURI,TemplatesInternalURI);
+ if (!dirList_AppendString(&b,lastPart)) { fprintf(stderr,"Could not append the end of the directory list\n"); }
+
+ *memoryUsed=b.used;
+ return b.memory;
 }

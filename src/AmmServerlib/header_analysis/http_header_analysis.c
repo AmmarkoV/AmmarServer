@@ -233,33 +233,36 @@ int ProcessFirstHTTPLine(struct HTTPHeader * output,char * request,unsigned int 
 int ProcessAuthorizationHTTPLine(struct AmmServer_Instance * instance,struct HTTPHeader * output,char * request,unsigned int request_length,unsigned int * payload_pos)
 {
         unsigned int payload_start = *payload_pos;
-        //fprintf(stderr,"Got an authorization string , whole line is %s \n",request);
         //It is an authorization line , typically like ->  `Authorization: Basic YWRtaW46YW1tYXI=`
-        //TODO : this needs some thought , it can be improved!
-        payload_start+=1;
-        while ( (payload_start<request_length) && (request[payload_start]==' ') ) { ++payload_start; }
-        payload_start+=strlen("Basic");
-        while ( (payload_start<request_length) && (request[payload_start]==' ') ) { ++payload_start; }
+        /*
+          FIX (header end detection) : This used to NUL terminate the credential in place , which overwrote the CR
+          ending this line ( and trim_last_empty_chars() zeroed bytes as well ). If this was the last header line and
+          the blank line after it arrived in a later recv() , the header end ( CRLFCRLF ) could no longer be found ,
+          the same failure described in AnalyzePOSTLineRequest()'s boundary parsing. The buffer is now only read ,
+          everything is bounded by request_length ( the length of this line , not including its CR/LF ).
+          While here : the scheme is now actually checked to be "Basic" ( it used to blindly skip 5 characters ) and the
+          credential is compared in constant time so response timing does not leak how much of it matched.
+        */
+        output->authorized=0;
+        while ( (payload_start<request_length) && ( (request[payload_start]==' ') || (request[payload_start]=='\t') ) ) { ++payload_start; }
+        if ( (request_length-payload_start<5) || (strncasecmp(request+payload_start,"Basic",5)!=0) ) { return 1; } //Not Basic auth , stays unauthorized
+        payload_start+=5;
+        while ( (payload_start<request_length) && ( (request[payload_start]==' ') || (request[payload_start]=='\t') ) ) { ++payload_start; }
 
-        if (payload_start<request_length)
+        unsigned int payloadEnd = payload_start;
+        while ( (payloadEnd<request_length) && (request[payloadEnd]!=' ') && (request[payloadEnd]!='\t') &&
+                (request[payloadEnd]!='\r') && (request[payloadEnd]!='\n') && (request[payloadEnd]!=0) ) { ++payloadEnd; }
+        unsigned int payloadLength = payloadEnd-payload_start;
+
+        const char * expected = instance->settings.BASE64PASSWORD;
+        unsigned int expectedLength = strlen(expected);
+        if ( (payloadLength>0) && (payloadLength==expectedLength) )
          {
-          trim_last_empty_chars(request,request_length);
-          char * payload = &request[payload_start];
-
-          //This header line still ends in CRLF , and base64 contains neither ,
-          //so cut the value short at the first one. trim_last_empty_chars()
-          //above trims the end of the whole request , not the end of this line ,
-          //so without this the comparison below is against "....==\r" and no
-          //correct password could ever match it.
-          unsigned int payloadLength = 0;
-          while ( (payload[payloadLength]!=0) &&
-                  (payload[payloadLength]!='\r') &&
-                  (payload[payloadLength]!='\n') ) { ++payloadLength; }
-          payload[payloadLength] = 0;
-
-          //fprintf(stderr,"Got an authorization string -> `%s` , ours is `%s`\n",payload,BASE64PASSWORD);
-          if (strcmp(instance->settings.BASE64PASSWORD,payload)==0) { output->authorized=1; } else
-                                                                      { output->authorized=0; }
+           //Constant time comparison ( for equal lengths , the length itself is not secret enough to matter here )
+           unsigned char difference=0;
+           unsigned int i=0;
+           for (i=0; i<payloadLength; i++) { difference |= (unsigned char) (request[payload_start+i] ^ expected[i]); }
+           output->authorized = (difference==0);
          }
     return 1;
 }
@@ -521,6 +524,15 @@ int AnalyzeHTTPLineRequest(
      if ( (MASTER_ENABLE_POST) && (output->requestType==POST) )
      {
         return AnalyzePOSTLineRequest(instance,output,request,request_length,lines_gathered );
+     }
+
+     //FIX (request smuggling / desync) : Content-Length used to be ignored for every method except POST , so the body
+     //of e.g. "GET / HTTP/1.1 + Content-Length: 40" was parsed as the next request on a keep-alive connection.
+     //Record it for every other method too ( and reject invalid/duplicate values like for POST ) ,
+     //ValidateParsedRequest() then closes the connection after answering instead of reading the body as a request.
+     if ( (output->requestType!=POST) && (request_length>=15) && (strncasecmp(request,"CONTENT-LENGTH:",15)==0) )
+     {
+        return ParseContentLengthHeaderValue(output,request+15,request_length-15);
      }
 
 

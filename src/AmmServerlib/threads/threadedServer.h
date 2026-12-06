@@ -42,6 +42,13 @@ int StartThreadedHTTPServer(struct AmmServer_Instance * instance,const char * ip
 int StopThreadedHTTPServer(struct AmmServer_Instance * instance);
 
 /**
+* @brief After StopThreadedHTTPServer , 1 if detached client threads that still use the instance are running
+* @ingroup threads
+* @param An AmmarServer Instance
+* @retval 1=Client threads still running,0=None left */
+int AmmServer_StopLeftClientThreadsRunning(struct AmmServer_Instance * instance);
+
+/**
 * @brief Ask if the HTTP server is running
 * @ingroup threads
 * @param An AmmarServer Instance

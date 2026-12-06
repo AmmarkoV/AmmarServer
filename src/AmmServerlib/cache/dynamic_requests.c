@@ -457,6 +457,11 @@ char * dynamicRequest_serveContent
                      {
                          errorID(ASV_ERROR_CLIENT_CAUSED_AN_OVERFLOW);
                          fprintf(stderr,"Problematic Rqst %s | Content Size %lu / Max Content Size %lu ",verified_filename,rqst->contentSize,rqst->MAXcontentSize);
+                         //FIX (heap over-read / information leak) : this used to only be logged , contentSize was still
+                         //returned below as *memSize and SendFile() then send()ed that many bytes , reading past the end
+                         //of the content buffer and leaking whatever heap memory followed it to the client. Never claim
+                         //more than the buffer can hold.
+                         rqst->contentSize = rqst->MAXcontentSize;
                      }
 
                      if (rqst->extraDataThatWillNeedToBeDeallocated!=0)

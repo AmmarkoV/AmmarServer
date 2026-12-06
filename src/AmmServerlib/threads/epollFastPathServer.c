@@ -171,6 +171,11 @@ static enum FastPathOneRequestResult TryServeOneRequest(struct AmmServer_Instanc
   unsigned int header_len=0;
   if (!find_header_terminator(peek,(unsigned int) peeked,&header_len)) { return FASTPATH_INELIGIBLE; } //header not fully buffered yet
 
+  //FIX : Cut the peeked copy at the end of THIS request's header. Every strcasestr() below used to also look at
+  //whatever followed it ( a request body or the next pipelined request ) , so e.g. a "Range:" in the next request
+  //changed how this one was handled. peek is our own local copy , only bytes past the header are hidden.
+  peek[header_len]=0;
+
   //Conservative disqualifiers - a false positive here just costs an unnecessary fallback , never a wrong response.
   //Every one of these is already handled correctly by SendFile()'s existing pipeline , so we simply don't try to
   //duplicate that logic here.
@@ -180,6 +185,10 @@ static enum FastPathOneRequestResult TryServeOneRequest(struct AmmServer_Instanc
        strcasestr(peek,"\nIf-Unmodified-Since:")!=0 ||
        strcasestr(peek,"\nExpect:")!=0              ||
        strcasestr(peek,"\nTransfer-Encoding:")!=0   ||
+       //FIX (request smuggling / desync) : this path only ever consumes header_len bytes , so a GET/HEAD that announces
+       //a body left that body in the socket to be parsed as the next request. The worker handles it ( it answers
+       //and then closes the connection , see ValidateParsedRequest() ).
+       strcasestr(peek,"\nContent-Length:")!=0      ||
        strcasestr(peek,"\nAccept-Encoding:")!=0     ||
        strcasestr(peek,"\nAuthorization:")!=0 )
    { return FASTPATH_INELIGIBLE; }

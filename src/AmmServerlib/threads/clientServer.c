@@ -216,7 +216,8 @@ int respondToClientBySendingAGeneratedDirectoryList(struct AmmServer_Instance * 
   ReducePathSlashes_Inplace(servefile);
 
   unsigned long sendSize = 0;
-  char * replyBody = GenerateDirectoryPage(servefile,transaction->incomingHeader.resource,&sendSize);
+  //FIX : the web root is passed in so the listing can refuse directories / hide entries that resolve outside of it
+  char * replyBody = GenerateDirectoryPage(instance->webserver_root,servefile,transaction->incomingHeader.resource,&sendSize);
   if (replyBody !=0)
         {
           //If Directory_listing enabled and directory is ok , send the generated site

@@ -12,6 +12,7 @@
 
 extern struct hashMap * captchaStrings;
 int AmmCaptcha_loadDictionary(char * dictFilename);
+int AmmCaptcha_answerForTesting(unsigned int captchaID,char * answer,unsigned int answerSize);
 
 static unsigned int failures=0;
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr,"FAIL %s:%d : %s\n",__FILE__,__LINE__,#cond); ++failures; } } while(0)
@@ -115,10 +116,37 @@ static void test_fullCycle(const char * font)
   CHECK(!AmmCaptcha_getCaptchaFrame(7,jpeg,&size));
 
   CHECK(AmmCaptcha_isReplyCorrect(7,0)==0);
-  CHECK(AmmCaptcha_isReplyCorrect(7,"definitely wrong")==0);
+
+  //Answers are no longer dictionary[captchaID % N] : a captcha whose image was never requested accepts nothing
+  CHECK(AmmCaptcha_isReplyCorrect(12345,"Ammar")==0);
+  CHECK(AmmCaptcha_isReplyCorrect(12345,"Server")==0);
+  CHECK(AmmCaptcha_isReplyCorrect(12345,"Captcha")==0);
+
+  //A correct answer is accepted exactly once ( no replay )
   char answer[64];
-  snprintf(answer,sizeof(answer),"%s",hashMap_GetKeyAtIndex(captchaStrings,7%3));
+  size = sizeof(jpeg);
+  CHECK(AmmCaptcha_getCaptchaFrame(7,jpeg,&size));
+  CHECK(AmmCaptcha_answerForTesting(7,answer,sizeof(answer)));
   CHECK(AmmCaptcha_isReplyCorrect(7,answer)==1);
+  CHECK(AmmCaptcha_isReplyCorrect(7,answer)==0);
+
+  //A wrong attempt uses the challenge up , guessing again is pointless
+  size = sizeof(jpeg);
+  CHECK(AmmCaptcha_getCaptchaFrame(7,jpeg,&size));
+  CHECK(AmmCaptcha_answerForTesting(7,answer,sizeof(answer)));
+  CHECK(AmmCaptcha_isReplyCorrect(7,"definitely wrong")==0);
+  CHECK(AmmCaptcha_isReplyCorrect(7,answer)==0);
+
+  //Every image request issues a new challenge , the previous answer stops working
+  size = sizeof(jpeg);
+  CHECK(AmmCaptcha_getCaptchaFrame(8,jpeg,&size));
+  CHECK(AmmCaptcha_answerForTesting(8,answer,sizeof(answer)));
+  size = sizeof(jpeg);
+  CHECK(AmmCaptcha_getCaptchaFrame(8,jpeg,&size));
+  char secondAnswer[64];
+  CHECK(AmmCaptcha_answerForTesting(8,secondAnswer,sizeof(secondAnswer)));
+  if (strcmp(answer,secondAnswer)!=0) { CHECK(AmmCaptcha_isReplyCorrect(8,answer)==0); } //The two random draws can pick the same word
+  else                                { CHECK(AmmCaptcha_isReplyCorrect(8,secondAnswer)==1); }
 
   CHECK(AmmCaptcha_destroy());
   CHECK(captchaStrings==0);

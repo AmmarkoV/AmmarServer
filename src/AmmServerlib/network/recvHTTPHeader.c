@@ -115,6 +115,17 @@ static int ValidateParsedRequest(struct AmmServer_Instance * instance,struct HTT
    }
 
   if (!KEEPALIVE_ENABLED) { output->keepalive=0; }
+
+  //FIX (request smuggling / desync) : We only read request bodies for POST. Any other request that announces a body
+  //( Content-Length > 0 , chunked is already refused above ) is still answered , but its body bytes are never read ,
+  //so the connection must not be reused : otherwise they would be parsed as the next request ( CL.0 desync ) , which
+  //a proxy in front of us considers part of this one. This has to come after every keepalive decision above ( and
+  //after the Connection: header was parsed ) so nothing can turn keep-alive back on.
+  if ( (output->requestType!=POST) && (output->hasContentLength) && (output->ContentLength>0) )
+   {
+     AmmServer_Warning("Non-POST request carries a %lu byte body we will not read , closing the connection after answering\n",output->ContentLength);
+     output->keepalive=0;
+   }
   return 1;
 }
 

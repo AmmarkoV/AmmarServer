@@ -135,8 +135,16 @@ static void test_saving()
     CHECK(!login(ro,"alice","newpassword"));
   }
   chmod(path("ro"),0700);
+  char oldSessionID[sizeof(ro->userList[0].sessionID)];
+  memcpy(oldSessionID,ro->userList[0].sessionID,sizeof(oldSessionID));
   CHECK(uadb_setPassword(ro,"alice","newpassword"));
   CHECK(login(ro,"alice","newpassword"));
+  //Changing the password also replaces the session ID , a stolen token must stop working
+  UserAccount_UserID sessionUser=0;
+  CHECK(strlen(ro->userList[0].sessionID)==30);
+  CHECK(strcmp(oldSessionID,ro->userList[0].sessionID)!=0);
+  CHECK(!uadb_getUserIDFromSessionID(ro,oldSessionID,&sessionUser));
+  CHECK(uadb_getUserIDFromSessionID(ro,ro->userList[0].sessionID,&sessionUser) && (sessionUser==0));
   CHECK(!uadb_setPassword(ro,"nobody","newpassword"));
   uadb_closeUserAccountDatabase(&ro);
   CHECK(!uadb_closeUserAccountDatabase(&ro)); //Already closed

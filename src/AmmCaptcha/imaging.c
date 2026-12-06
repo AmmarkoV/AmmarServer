@@ -102,7 +102,9 @@ int bitBltImage(struct Image * target , unsigned int targetX,unsigned int target
    {
     srcR=sourcePixels;  srcG=sourcePixels+1;  srcB=sourcePixels+2;
 
-    if ( (*srcR!=255) || (*srcG!=255) || (*srcB!=255) )
+    //FIX : srcR/G/B are plain ( signed ) char pointers , so comparing them with 255 was always true and white pixels
+    //were never treated as the transparent background. Compare the bytes as unsigned values.
+    if ( ((unsigned char)*srcR!=255) || ((unsigned char)*srcG!=255) || ((unsigned char)*srcB!=255) )
     {
      *targetPixels=*sourcePixels; ++targetPixels; ++sourcePixels;
      *targetPixels=*sourcePixels; ++targetPixels; ++sourcePixels;

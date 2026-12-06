@@ -67,6 +67,28 @@ int addPOSTDataBoundary(struct HTTPHeader * output,char * ptr)
 }
 
 
+/*
+  FIX : Find the name="..." parameter of a part's Content-Disposition. A plain memmem() for `name="` returned the first
+  occurrence , which is INSIDE `filename="` whenever filename comes first ( form-data; filename="a.txt"; name="f" is
+  valid and some clients send it ) , so the part got registered as "a.txt" and a lookup for "f" failed.
+  A real parameter is preceded by ';' or whitespace , so skip matches that are part of a longer parameter name.
+*/
+static char * findDispositionNameParameter(char * configuration,unsigned int configurationLength)
+{
+  char * cursor = configuration;
+  unsigned int remaining = configurationLength;
+  while (remaining>=6)
+  {
+    char * found = (char*) memmem(cursor,remaining,"name=\"",6);
+    if (found==0) { return 0; }
+    if ( (found==configuration) || (found[-1]==';') || (found[-1]==' ') || (found[-1]=='\t') ) { return found; }
+    //Part of e.g. filename=" , keep looking after it
+    remaining -= (unsigned int) (found+1-cursor);
+    cursor = found+1;
+  }
+  return 0;
+}
+
 int finalizePOSTData(struct HTTPHeader * output)
 {
  fprintf(stderr,"finalizePOSTData POSTItems : %p , %u items\n",output->POSTItem , output->POSTItemNumber);
@@ -135,7 +157,7 @@ int finalizePOSTData(struct HTTPHeader * output)
                                                                        );
 
 
-    char * name = (char*) memmem(configuration,configurationLength,"name=\"",6);
+    char * name = findDispositionNameParameter(configuration,configurationLength); //FIX : not the "name=" inside "filename="
     if (name!=0)
      {
        output->POSTItem[i].name = name+6; //skip name="
@@ -197,7 +219,7 @@ int finalizePOSTData(struct HTTPHeader * output)
        }
   } else
   {
-    char * name = (char*) memmem(configuration,configurationLength,"name=\"",6);
+    char * name = findDispositionNameParameter(configuration,configurationLength); //FIX : not the "name=" inside "filename="
     if (name!=0)
      {
        output->POSTItem[i].name = name+6; //skip name="

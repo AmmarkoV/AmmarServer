@@ -159,6 +159,18 @@ int AmmServer_Stop(struct AmmServer_Instance * instance)
   }
 
   ASRV_StopHTTPServer(instance);
+
+  //FIX (use-after-free on shutdown) : detached client threads that outlived the shutdown wait ( see
+  //StopThreadedHTTPServer ) still use the cache , the session list , the thread pool and the instance itself.
+  //Freeing them here used to make those threads touch freed memory , leaking them instead is harmless at shutdown.
+  if (AmmServer_StopLeftClientThreadsRunning(instance))
+  {
+    AmmServer_Error("Client threads are still running , not freeing the server instance\n");
+    CloseAccessAndErrorLogs();
+    warningID(ASV_WARNING_STOP_COMPLETED);
+    return 0;
+  }
+
   cache_Destroy(instance);
   sessionList_close(instance->sessionList);
 
@@ -205,6 +217,7 @@ struct AmmServer_Instance * AmmServer_StartSSL( const char * name ,
   memset(instance,0,sizeof(struct AmmServer_Instance));
 
   instance->sslserversock          = -1;
+  instance->serversock             = -1; //FIX : 0 is stdin , StopThreadedHTTPServer() must not shutdown() it if no socket was ever made
   instance->accept_epoll_fd        = -1;
   instance->apiNotifyFd            = -1;
   instance->settings.HTTPS_PORT    = 443;
@@ -287,6 +300,7 @@ static struct AmmServer_Instance * StartInstance( const char * name ,
   memset(instance,0,sizeof(struct AmmServer_Instance));
 
   instance->sslserversock          = -1;
+  instance->serversock             = -1; //FIX : 0 is stdin , StopThreadedHTTPServer() must not shutdown() it if no socket was ever made
   instance->accept_epoll_fd        = -1;
   instance->apiNotifyFd            = -1;
   instance->settings.HTTPS_PORT    = 443;

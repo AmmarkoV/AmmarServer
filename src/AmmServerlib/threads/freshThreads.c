@@ -155,5 +155,8 @@ int SpawnThreadToServeNewClient(struct AmmServer_Instance * instance,int clients
 
 unsigned int getActiveFreshThreads(struct AmmServer_Instance * instance)
 {
- return (unsigned int) (instance->CLIENT_THREADS_STOPPED - instance->CLIENT_THREADS_STARTED);
+ //FIX : the subtraction was the wrong way round ( STOPPED - STARTED ) , which wrapped around to ~4 billion whenever any
+ //thread was active. STOPPED is incremented atomically by the client threads , read it the same way.
+ return (unsigned int) ( __atomic_load_n(&instance->CLIENT_THREADS_STARTED,__ATOMIC_SEQ_CST) -
+                         __atomic_load_n(&instance->CLIENT_THREADS_STOPPED,__ATOMIC_SEQ_CST) );
 }

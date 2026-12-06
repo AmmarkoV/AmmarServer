@@ -14,10 +14,22 @@
 #define SESSION_VALUE_SCRATCH_SIZE 4096
 static __thread char sessionValueScratch[SESSION_VALUE_SCRATCH_SIZE];
 
+/*
+  FIX (use-after-free) : sessiontList_GetInfo()/StoreInfo()/UnsetInfo() used to look the entry up under tableLock ,
+  RELEASE tableLock and only then lock entry->lock. In that window a concurrent sessionList_Destroy() ( logout ) ,
+  lazy expiry or capacity eviction could remove the entry , which frees it and destroys its mutex , so the first
+  thread then locked a destroyed mutex inside freed memory.
+  Now lookups take entry->lock while STILL holding tableLock ( lock order is always tableLock -> entry->lock , nothing
+  takes tableLock while holding an entry lock ) , and this destructor , which only runs with tableLock held or at
+  shutdown , acquires entry->lock before freeing. So it waits for whoever is using the entry to finish , and once
+  tableLock is ours no new user can find it anymore.
+*/
 static void destroySessionEntryCallback(void * payload)
 {
   struct sessionEntry * entry = (struct sessionEntry *) payload;
   if (entry==0) { return; }
+  pthread_mutex_lock(&entry->lock);   //Wait for any thread that is still using this entry
+  pthread_mutex_unlock(&entry->lock); //Nobody else can reach it anymore , see above
   if (entry->data!=0) { hashMap_Destroy(entry->data); }
   pthread_mutex_destroy(&entry->lock);
   free(entry);
@@ -188,12 +200,12 @@ const char * sessiontList_GetInfo(struct sessionListContext * sessionList,const 
 
   pthread_mutex_lock(&sessionList->tableLock);
   struct sessionEntry * entry = findSessionLocked(sessionList,sessionToken);
+  if (entry!=0) { pthread_mutex_lock(&entry->lock); } //FIX (use-after-free) : before releasing tableLock , see destroySessionEntryCallback()
   pthread_mutex_unlock(&sessionList->tableLock);
   if (entry==0) { return 0; }
 
   const char * result=0;
 
-  pthread_mutex_lock(&entry->lock);
   unsigned long index=0;
   if (hashMap_FindIndexSerial(entry->data,name,&index))
   {
@@ -221,10 +233,10 @@ int sessiontList_StoreInfo(struct sessionListContext * sessionList,const char * 
 
   pthread_mutex_lock(&sessionList->tableLock);
   struct sessionEntry * entry = findSessionLocked(sessionList,sessionToken);
+  if (entry!=0) { pthread_mutex_lock(&entry->lock); } //FIX (use-after-free) : before releasing tableLock , see destroySessionEntryCallback()
   pthread_mutex_unlock(&sessionList->tableLock);
   if (entry==0) { return 0; }
 
-  pthread_mutex_lock(&entry->lock);
   //hashMap_Add() is append-only ( no in-place update ) - remove any previous value for this key first so
   //repeated _SESSIONset() calls on the same key don't leak stale duplicate entries or leave lookups ambiguous.
   if (hashMap_ContainsKey(entry->data,name)) { hashMap_RemoveKey(entry->data,name); }
@@ -240,10 +252,10 @@ int sessiontList_UnsetInfo(struct sessionListContext * sessionList,const char * 
 
   pthread_mutex_lock(&sessionList->tableLock);
   struct sessionEntry * entry = findSessionLocked(sessionList,sessionToken);
+  if (entry!=0) { pthread_mutex_lock(&entry->lock); } //FIX (use-after-free) : before releasing tableLock , see destroySessionEntryCallback()
   pthread_mutex_unlock(&sessionList->tableLock);
   if (entry==0) { return 0; }
 
-  pthread_mutex_lock(&entry->lock);
   int ok = hashMap_RemoveKey(entry->data,name);
   pthread_mutex_unlock(&entry->lock);
 

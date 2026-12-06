@@ -271,33 +271,41 @@ int struct_cmp_urldb_items(const void *a, const void *b)
     struct URLDB *ia = (struct URLDB *)a;
     struct URLDB *ib = (struct URLDB *)b;
 
-    return(ia->shortURLHash > ib->shortURLHash);
+    //FIX : a qsort() comparator has to return negative / zero / positive. This returned only 0 or 1 ( never "less" ) ,
+    //which glibc's merge sort happens to tolerate but its quicksort fallback does not , leaving the array unsorted ,
+    //ResortDB() then failed and the service refused to start.
+    return (ia->shortURLHash > ib->shortURLHash) - (ia->shortURLHash < ib->shortURLHash);
 }
 
 
 
+/*
+  FIX (wrong redirects / squatting) : lookups used to compare ONLY the djb2 hash of the short name , never the name
+  itself. djb2 collides trivially ( "Ab" and "BA" both hash to 65*33+98 = 66*33+65 ) , so once /Ab existed /BA
+  redirected to Ab's target and could never be registered , and an attacker could block names in advance by registering
+  colliding ones. A hash match now also has to be an exact string match.
+*/
+static int linkMatches(unsigned int i,unsigned long hash,const char * shortURL)
+{
+  return ( (links[i].shortURLHash==hash) && (links[i].shortURL!=0) && (strcmp(links[i].shortURL,shortURL)==0) );
+}
+
  unsigned int Find_longURLSerial(char * shortURL,int * found)
 {
   *found = 0;
-  if (loaded_links==0) { return 0; }
+  if ( (loaded_links==0) || (shortURL==0) ) { return 0; }
 
   unsigned long our_hash = hashURL(shortURL);
-  int i=loaded_links-1;
+  unsigned int i=loaded_links;
   while ( i > 0 )
    {
-     if (our_hash==links[i].shortURLHash)
+     --i;
+     if (linkMatches(i,our_hash,shortURL)) //FIX : hash AND name , see linkMatches()
           {
             *found = 1;
             return i;
           }
-      --i;
    }
-
-   if (our_hash==links[0].shortURLHash)
-          {
-            *found = 1;
-            return 0;
-          }
 
   return 0;
 }
@@ -320,12 +328,25 @@ int struct_cmp_urldb_items(const void *a, const void *b)
      mid=(unsigned int) beg + ( (fin-beg)/2 );
      if (mid >= binarySearchLastElement)
         { AmmServer_Error("Binary Search overflowed ( beg %u mid %u fin %u ) , binarySearchLastElement %u \n",beg,mid,fin,binarySearchLastElement); break; } else
-     if (our_hash<links[mid].shortURLHash) { fin=mid-1; } else
+     if (our_hash<links[mid].shortURLHash) { if (mid==0) { break; } fin=mid-1; } else //FIX : mid-1 used to wrap around when mid==0
      if (our_hash>links[mid].shortURLHash) { beg=mid+1; } else
                                            {
-                                             *found = 1;
-                                             AmmServer_Success("Found %s using binary search\n",shortURL);
-                                             return mid;
+                                             //FIX : equal hash is not enough , colliding names sit next to each other in the
+                                             //sorted part , check every one of them for an exact name match
+                                             unsigned int first=mid;
+                                             while ( (first>0) && (links[first-1].shortURLHash==our_hash) ) { --first; }
+                                             unsigned int candidate=first;
+                                             while ( (candidate<binarySearchLastElement) && (links[candidate].shortURLHash==our_hash) )
+                                             {
+                                               if (linkMatches(candidate,our_hash,shortURL))
+                                               {
+                                                 *found = 1;
+                                                 AmmServer_Success("Found %s using binary search\n",shortURL);
+                                                 return candidate;
+                                               }
+                                               ++candidate;
+                                             }
+                                             break; //Only collisions in the sorted part , the unsorted tail is searched below
                                            }
    }
   }
@@ -478,34 +499,53 @@ unsigned long Add_MyURL(char * longURL,char * shortURL,int saveit)
 }
 
 
+//Read one line into buffer ( without its line ending ) , returns 0 at end of file. Lines longer than the buffer are
+//consumed completely and reported as too long ( *tooLong=1 ) instead of spilling into the next read.
+static int readDBLine(FILE * pFile,char * buffer,unsigned int bufferSize,int * tooLong)
+{
+  *tooLong=0;
+  if (fgets(buffer,bufferSize,pFile)==0) { return 0; }
+  unsigned int length = strlen(buffer);
+  if ( (length>0) && (buffer[length-1]=='\n') ) { buffer[--length]=0; } else
+  if (!feof(pFile))
+   {
+     *tooLong=1;
+     int c;
+     while ( ((c=fgetc(pFile))!=EOF) && (c!='\n') ) { }
+   }
+  if ( (length>0) && (buffer[length-1]=='\r') ) { buffer[--length]=0; }
+  return 1;
+}
+
 int LoadMyURLDBFile(char * filename)
 {
     fprintf(stderr,"Trying to load DB from file %s \n",filename);
-    /*
-    char curdir[1024]={0};
-    getcwd(curdir,1024);
-    fprintf(stderr,"Current Directory is %s \n",curdir);
-    */
 
+    /*
+      FIX (database corruption) : records are written as "longURL\nshortURL\n" but were read back with
+      fscanf("%2047s") , which stops at the first whitespace. A long URL containing a space ( accepted by the old input
+      filter ) split into two "lines" , so on the next restart every later record was shifted by one : short and long
+      names swapped and an attacker could inject arbitrary pairs. Read whole lines instead , and skip records that are
+      too long or empty rather than letting them desynchronize the rest of the file.
+    */
     FILE * pFile;
     pFile = fopen (filename,"r");
     if (pFile!=0)
     {
-       char longURL[MAX_LONG_URL_SIZE]={0};
-       char shortURL[MAX_TO_SIZE]={0};
+       char longURL[MAX_LONG_URL_SIZE+2]={0};
+       char shortURL[MAX_TO_SIZE+2]={0};
 
        unsigned int i=0;
-       while (!feof(pFile))
+       for (;;)
         {
-           memset(longURL,0,MAX_LONG_URL_SIZE);
-           memset(shortURL,0,MAX_TO_SIZE);
+           int longTooLong=0,shortTooLong=0;
+           if (!readDBLine(pFile,longURL,sizeof(longURL),&longTooLong))   { break; }
+           if (!readDBLine(pFile,shortURL,sizeof(shortURL),&shortTooLong))
+              { AmmServer_Warning("Record %u of file %s has no short URL line , ignoring it",i,filename); break; }
 
-           int res = fscanf (pFile, "%2047s\n", longURL);  //MAX_LONG_URL_SIZE-1
-           if (res!=1) { AmmServer_Warning("error (?) reading longURL (%s) item line %u of file %s ",longURL,i,filename); }
-               res = fscanf (pFile, "%31s\n", shortURL); //MAX_TO_SIZE-1
-           if (res!=1) { AmmServer_Warning("error (?) reading shortURL (%s) item line %u of file %s ",shortURL,i,filename); }
-
-           Add_MyURL(longURL,shortURL,0 /*We dont want to reappend it :P*/);
+           if ( (longTooLong) || (shortTooLong) || (longURL[0]==0) || (shortURL[0]==0) )
+              { AmmServer_Warning("Skipping malformed record %u of file %s",i,filename); } else
+              { Add_MyURL(longURL,shortURL,0 /*We dont want to reappend it :P*/); }
            ++i;
         }
      fclose (pFile);

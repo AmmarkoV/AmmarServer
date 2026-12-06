@@ -72,6 +72,33 @@ static int getRandomBytes(unsigned char * out,unsigned int len)
   return (got==len);
 }
 
+/*
+  FIX (weak / permanent session IDs) : A user's sessionID ( the legacy per-account token uadbWeb_getAuthenticatedUser()
+  accepts ) is now always generated here , from the CSPRNG only. The old fallback , uadb_getBackRandomFileDigitsInplace() ,
+  uses rand() which this library never seeds , so it produced the SAME "random" token sequence on every run.
+  Returns 0 ( and leaves sessionIDOut untouched ) when no secure randomness is available.
+*/
+static int generateSessionID(char * sessionIDOut,unsigned int sessionIDOutSize)
+{
+  //sessionID is char[32] , so it only has room for 31 characters plus the NUL terminator : 15 bytes -> 30 hex chars
+  unsigned char sessionSeed[15];
+  if (!getRandomBytes(sessionSeed,sizeof(sessionSeed))) { return 0; }
+  SHA256_ToHex(sessionSeed,sizeof(sessionSeed),sessionIDOut,sessionIDOutSize);
+  memset(sessionSeed,0,sizeof(sessionSeed));
+  return 1;
+}
+
+//Constant time string equality , so response timing does not reveal how much of a secret token matched
+static int secretsEqual(const char * a,const char * b)
+{
+  size_t aLength = strlen(a);
+  size_t bLength = strlen(b);
+  unsigned char difference = (aLength!=bLength);
+  size_t i=0;
+  for (i=0; i<aLength; i++) { difference |= (unsigned char) (a[i] ^ b[ (bLength>0) ? (i%bLength) : 0 ]); }
+  return (difference==0);
+}
+
 //Stores "<saltHex>:<hashHex>" - salt is random per user, hash is SHA-256 of (salt||password), then re-applied to
 //its own output PASSWORD_HASH_ITERATIONS-1 more times ( simple manual stretching - slows brute force down
 //somewhat without pulling in a bcrypt/Argon2/scrypt dependency ). Deliberately modest - good enough for a
@@ -293,7 +320,8 @@ int uadb_getUserIDFromSessionID(
 
  for (i=0; i<uadb->userListSize; i++)
  {
-   if (strcmp(uadb->userList[i].sessionID,sessionID)==0)
+   //FIX : the session ID is a secret , compare it in constant time , and never match an account without one
+   if ( (uadb->userList[i].sessionID[0]!=0) && (secretsEqual(uadb->userList[i].sessionID,sessionID)) )
    {
        *userID=i;
        return 1;
@@ -431,14 +459,13 @@ int uadb_addUser(
  }
  hashPassword(password,salt,sizeof(salt),uadb->userList[newID].password,sizeof(uadb->userList[newID].password));
 
- //sessionID is char[32] , so it only has room for 31 characters plus the NUL terminator. Hex-encoded CSPRNG bytes
- //( 15 bytes -> 30 hex chars ) preferred over the legacy unseeded-rand() uadb_getBackRandomFileDigitsInplace() -
- //falls back to it only if the CSPRNG is genuinely unavailable, same as the password salt above would refuse
- //outright, but a session ID isn't worth failing account creation over.
- unsigned char sessionSeed[15];
- if (getRandomBytes(sessionSeed,sizeof(sessionSeed)))
-      { SHA256_ToHex(sessionSeed,sizeof(sessionSeed),uadb->userList[newID].sessionID,sizeof(uadb->userList[newID].sessionID)); }
- else { uadb_getBackRandomFileDigitsInplace(uadb->userList[newID].sessionID,31); }
+ //FIX : no more predictable rand() fallback for the session ID , refuse to create the account instead ( exactly like
+ //the password salt above ) , see generateSessionID()
+ if (!generateSessionID(uadb->userList[newID].sessionID,sizeof(uadb->userList[newID].sessionID)))
+ {
+   fprintf(stderr,"Could not obtain secure randomness for a new account's session ID - refusing to create it\n");
+   return 0;
+ }
 
  ++uadb->userListSize;
 
@@ -469,12 +496,25 @@ int uadb_setPassword(
        fprintf(stderr,"Could not obtain secure randomness for a new password salt - leaving the password unchanged\n");
        return 0;
      }
+     //FIX (session survives a password change) : the account's sessionID never changed , so a stolen token kept
+     //working forever , even after the victim changed their password. Issue a new one together with the new password.
+     char newSessionID[sizeof(uadb->userList[i].sessionID)];
+     if (!generateSessionID(newSessionID,sizeof(newSessionID)))
+     {
+       fprintf(stderr,"Could not obtain secure randomness for a new session ID - leaving the password unchanged\n");
+       return 0;
+     }
+
      char previous[sizeof(uadb->userList[i].password)];
+     char previousSessionID[sizeof(uadb->userList[i].sessionID)];
      memcpy(previous,uadb->userList[i].password,sizeof(previous));
+     memcpy(previousSessionID,uadb->userList[i].sessionID,sizeof(previousSessionID));
      hashPassword(password,salt,sizeof(salt),uadb->userList[i].password,sizeof(uadb->userList[i].password));
+     memcpy(uadb->userList[i].sessionID,newSessionID,sizeof(newSessionID));
      if (!uadb_saveUserAccountDatabase(uadb))
-     { //Keep memory and file in agreement , the old password still works
+     { //Keep memory and file in agreement , the old password ( and session ID ) still works
        memcpy(uadb->userList[i].password,previous,sizeof(previous));
+       memcpy(uadb->userList[i].sessionID,previousSessionID,sizeof(previousSessionID));
        return 0;
      }
      return 1;

@@ -165,6 +165,43 @@ static int ParseContentLengthValue(const char * value,unsigned int length,unsign
   return 1;
 }
 
+/*
+  FIX (request smuggling / desync) : Content-Length used to only be parsed for POST requests ( this file is only
+  reached through AnalyzePOSTLineRequest ). A GET/HEAD carrying "Content-Length: 40" was considered complete at its
+  blank line and on a keep-alive connection its body was then parsed as the NEXT request , which a reverse proxy in
+  front of us ( see scripts/ ) treats as part of the first one. This helper is now shared with
+  AnalyzeHTTPLineRequest() so the length is recorded for every method , ValidateParsedRequest() then refuses to
+  keep such a connection alive.
+  Returns 1 if a valid , non duplicate Content-Length was stored.
+*/
+int ParseContentLengthHeaderValue(struct HTTPHeader * output,const char * value,unsigned int length)
+{
+  unsigned long parsedLength=0;
+  if ( (!ParseContentLengthValue(value,length,&parsedLength)) ||
+       (output->hasContentLength) )
+   {
+     output->contentLengthInvalid=1;
+     output->ContentLength=0;
+     return 0;
+   }
+  output->ContentLength=parsedLength;
+  output->hasContentLength=1;
+  return 1;
+}
+
+/*Case insensitive search for needle inside the first haystackLength bytes of haystack ( which is NOT NUL terminated ) */
+static const char * boundedCaseInsensitiveSearch(const char * haystack,unsigned int haystackLength,const char * needle)
+{
+  unsigned int needleLength=strlen(needle);
+  if (needleLength>haystackLength) { return 0; }
+  unsigned int i=0;
+  for (i=0; i+needleLength<=haystackLength; i++)
+   {
+     if (strncasecmp(haystack+i,needle,needleLength)==0) { return haystack+i; }
+   }
+  return 0;
+}
+
 /*True when this line starts after the request header's blank line, i.e. it is
   part of a multipart body rather than a request header.  Such lines may still
   be needed for boundary registration , but they must not overwrite request
@@ -229,50 +266,58 @@ int AnalyzePOSTLineRequest(
                  //output->contentTypeIndex=payload_start;
                  output->contentType=request+payload_start;
                  output->contentTypeLength=request_length-payload_start;
-                 char * boundary = strstr(request+payload_start,"boundary=");
-                 if (boundary==0)
+                 {
+                   /*
+                     FIX (header end detection / out of bounds search) : The boundary used to be located with an unbounded
+                     strstr() that could run past this Content-Type line into later headers or the body , and was then
+                     NUL terminated IN PLACE by countStringUntilNewLine() , which overwrote the CR that ends this line.
+                     When this line was the last header and arrived in an earlier recv() than the blank line after it ,
+                     the header end ( CRLFCRLF ) became \0\nCRLF and keepAnalyzingHTTPHeader() then locked onto the first
+                     multipart part's blank line instead : part preamble lines were analyzed as request headers and the
+                     expected size overshot so the request hung until the socket timeout.
+                     Now the search is bounded to this line , nothing is written to the buffer ( boundary is a
+                     pointer + length pair , every user goes through boundaryLength ) , a quoted boundary="..." has its
+                     quotes removed , and an empty boundary ( which used to match every later line through strstr(line,"") )
+                     is rejected. RFC 2046 limits boundaries to 70 characters.
+                   */
+                   const char * line = request+payload_start;
+                   unsigned int lineLength = (request_length>payload_start) ? request_length-payload_start : 0;
+                   const char * boundaryParameter = boundedCaseInsensitiveSearch(line,lineLength,"boundary=");
+                   if (boundaryParameter==0)
                       {
-                         fprintf(stderr,"Could not find `boundary=` in string \n");
-                         //fprintf(stderr,"Could not find `boundary=` in string `%s` \n",output->contentType);
-                         return 0;
+                        //Not multipart ( e.g. application/x-www-form-urlencoded ) , no boundary to register
+                        return 0;
+                      }
+
+                   char * boundary = (char *) boundaryParameter + 9; //Skip the characters `boundary=`
+                   const char * lineEnd = line + lineLength;
+                   unsigned int boundaryLength = 0;
+                   if ( (boundary<lineEnd) && (*boundary=='"') )
+                      {
+                        ++boundary; //Quoted boundary , value runs until the closing quote
+                        while ( (boundary+boundaryLength<lineEnd) && (boundary[boundaryLength]!='"') ) { ++boundaryLength; }
+                        if (boundary+boundaryLength>=lineEnd) { AmmServer_Error("Unterminated quoted POST boundary , rejecting it.."); return 0; }
                       } else
                       {
-                         fprintf(stderr,"Detected a Boundary\n");
-                         boundary+=9; //Skip the characters `boundary=`
-                         output->boundary =  boundary;//GetNewStringFromHTTPHeaderFieldPayload(boundary,output->boundaryLength);
-
-                         output->boundaryLength = countStringUntilNewLine(boundary,request_length); //TODO: request_length is not be correct..
-                         fprintf(stderr,"Detected Boundary Length is = %u \n",output->boundaryLength);
-
-
-                         if (output->boundaryLength>64)
-                         {
-                           AmmServer_Error("Huge POST boundary requested, we reject it (%u)..",output->boundaryLength);
-                           output->boundaryLength = 0;
-                           output->boundary =0;
-                           return 0;
-                         } else
-                         {
-                          //Null terminate boundary
-                          output->boundary[output->boundaryLength]=0;
-                         }
-
-
-                         if (output->boundary==0)
-                            {
-                              fprintf(stderr,"Could not get boundary\n");
-                              output->boundaryLength = 0;
-                              return 0;
-                            } else
-                            {
-                             fprintf(stderr,"Detected Boundary is = `%s` \n",output->boundary); //Do not print all the file here..
-                             fprintf(stderr,"Detected Boundary points to %p \n",output->boundary); //Do not print all the file here..
-                             if (createPOSTData(output) )
-                             {
-                              return 1;
-                             }
-                            }
+                        while ( (boundary+boundaryLength<lineEnd) &&
+                                (boundary[boundaryLength]!=';') && (boundary[boundaryLength]!=' ') && (boundary[boundaryLength]!='\t') &&
+                                (boundary[boundaryLength]!='\r') && (boundary[boundaryLength]!='\n') && (boundary[boundaryLength]!=0) )
+                              { ++boundaryLength; }
                       }
+
+                   if ( (boundaryLength==0) || (boundaryLength>70) )
+                      {
+                        AmmServer_Error("Invalid POST boundary length requested , we reject it (%u)..",boundaryLength);
+                        output->boundaryLength = 0;
+                        output->boundary =0;
+                        return 0;
+                      }
+
+                   output->boundary       = boundary;
+                   output->boundaryLength = boundaryLength;
+                   fprintf(stderr,"Detected Boundary is = `%.*s` ( %u bytes ) \n",(int) boundaryLength,boundary,boundaryLength);
+                   if (createPOSTData(output) ) { return 1; }
+                 }
                  //This may be reached..
                  return 0;
               break;
@@ -296,40 +341,33 @@ int AnalyzePOSTLineRequest(
                 //a file part overwrite the request body size.
                 if (lineIsBody) { return 0; }
 
-                {
-                  unsigned long parsedLength=0;
-                  if ( (!ParseContentLengthValue(request+payload_start,request_length-payload_start,&parsedLength)) ||
-                       (output->hasContentLength) )
-                   {
-                     output->contentLengthInvalid=1;
-                     output->ContentLength=0;
-                     return 0;
-                   }
-                  output->ContentLength=parsedLength;
-                  output->hasContentLength=1;
-                  return (output->ContentLength!=0);
-                }
+                if (!ParseContentLengthHeaderValue(output,request+payload_start,request_length-payload_start)) { return 0; }
+                return (output->ContentLength!=0);
             break;
 
           };
 
           //Scan for boundary if we have a boundary
-          if (output->boundary!=0)
+          /*
+            FIX (quadratic CPU DoS / NUL dependence) : This used to strstr() the whole remaining buffer for the boundary
+            on EVERY line ( lines are not NUL terminated , so strstr ran to the end of the request ) and then scan back
+            for a newline. A multi-megabyte body of short lines without a boundary cost ~N^2/4 byte comparisons. It also
+            depended on the boundary being NUL terminated in place. RFC 2046 says a delimiter is a line that STARTS with
+            "--" followed by the boundary , so that is all we check now , in O(boundaryLength) and within this line.
+          */
+          if ( (output->boundary!=0) && (output->boundaryLength>0) )
           {
-             char * foundBoundary = strstr(request,output->boundary);
-             if ( foundBoundary !=0 )
+             unsigned int bl = output->boundaryLength;
+             if ( (request_length>=2+bl) && (request[0]=='-') && (request[1]=='-') &&
+                  (memcmp(request+2,output->boundary,bl)==0) )
              {
-               if (!foundNewLineBeforePosition(request,foundBoundary))
-               {
+                char * foundBoundary = request+2;
                 //The closing delimiter "--boundary--" ends the body , it does not start a part
                 //( registering it produced a nameless extra part on every multipart POST )
-                if ( (foundBoundary[output->boundaryLength]=='-') && (foundBoundary[output->boundaryLength+1]=='-') ) { return 0; }
+                if ( (request_length>=2+bl+2) && (foundBoundary[bl]=='-') && (foundBoundary[bl+1]=='-') ) { return 0; }
                 //AmmServer_Success("CHECKED BOUNDARY AND FOUND IT");
-                return addPOSTDataBoundary(output,foundBoundary+output->boundaryLength);
-               }
+                return addPOSTDataBoundary(output,foundBoundary+bl);
              }
-
-
           }
 
 

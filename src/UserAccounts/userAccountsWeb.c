@@ -8,7 +8,10 @@
 int uadbWeb_getAuthenticatedUser(struct UserAccountDatabase * uadb , struct AmmServer_DynamicRequest * rqst , char * outUsername , unsigned int outUsernameSize)
 {
   char sessionID[64]={0};
-  if ( (!_GETcpy(rqst,"s",sessionID,sizeof(sessionID))) && (!_POSTcpy(rqst,"s",sessionID,sizeof(sessionID))) )
+  //FIX (session token leaked through URLs) : this used to also accept the token from the query string ( ?s=... ) , where
+  //it ends up in access logs , proxy logs , browser history and the Referer header sent to every external site a page
+  //links to. It is the account's long lived secret , so only accept it from a POST body.
+  if (!_POSTcpy(rqst,"s",sessionID,sizeof(sessionID)))
   {
     return 0;
   }
