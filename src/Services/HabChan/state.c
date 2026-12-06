@@ -149,7 +149,10 @@ void fillTimestampNow( struct timestamp * t )
 {
   if (t==0) { return; }
   time_t now = time(0);
-  struct tm * lt = localtime(&now);
+  //FIX : localtime/gmtime return a pointer to one static struct tm shared by every thread , another client thread converting a time between this call and the reads below overwrote it ; the _r version fills a struct of our own.
+  struct tm ltStorage={0};
+  struct tm * lt = localtime_r(&now,&ltStorage);
+  if (lt==0) { lt=&ltStorage; } //An unrepresentable time leaves the zeroed struct
   t->year   = lt->tm_year+1900;
   t->month  = lt->tm_mon+1;
   t->day    = lt->tm_mday;

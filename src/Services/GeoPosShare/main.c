@@ -65,7 +65,10 @@ int appendGPS_OSM_Format(char * filename , char  * from , char * message , char 
         if (!dontWriteHeader)
                { fprintf(fp,"lat\tlon\ttitle\tdescription\ticon\ticonSize\ticonOffset\n");     }
         time_t clock = time(NULL);
-        struct tm * ptm = gmtime ( &clock );
+        //FIX : localtime/gmtime return a pointer to one static struct tm shared by every thread , another client thread converting a time between this call and the reads below overwrote it ; the _r version fills a struct of our own.
+        struct tm ptmStorage={0};
+        struct tm * ptm = gmtime_r(&clock,&ptmStorage);
+        if (ptm==0) { ptm=&ptmStorage; } //An unrepresentable time leaves the zeroed struct
 
         char timeStr[128]={0};
         //Time is GMT
@@ -85,7 +88,10 @@ int appendGPSMessage(char * filename , char  * from , char * message , char * la
     if (fp!=0)
     {
         time_t clock = time(NULL);
-        struct tm * ptm = gmtime ( &clock );
+        //FIX : localtime/gmtime return a pointer to one static struct tm shared by every thread , another client thread converting a time between this call and the reads below overwrote it ; the _r version fills a struct of our own.
+        struct tm ptmStorage={0};
+        struct tm * ptm = gmtime_r(&clock,&ptmStorage);
+        if (ptm==0) { ptm=&ptmStorage; } //An unrepresentable time leaves the zeroed struct
 
         char timeStr[128]={0};
         //Time is GMT

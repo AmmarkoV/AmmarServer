@@ -61,8 +61,13 @@ char TemplatesInternalURI[MAX_RESOURCE] = TEMPLATE_INTERNAL_URI;
 
 int instance_WeCanCommitMoreMemory(struct AmmServer_Instance * instance,unsigned long additional_mem_to_malloc_in_bytes)
 {
-  if ((unsigned int) MAX_CACHE_SIZE_FOR_EACH_FILE_IN_MB*1024*1024<additional_mem_to_malloc_in_bytes) { fprintf(stderr,"This file exceedes the maximum cache size for individual files , it will not be cached\n");  return 0;  }
-  if ((unsigned int) MAX_CACHE_SIZE_IN_MB*1024<instance->loaded_cache_items_Kbytes+additional_mem_to_malloc_in_bytes/1024)  { fprintf(stderr,"We have reached the soft cache limit of %d MB\n",MAX_CACHE_SIZE_IN_MB);  return 0; }
+  //FIX : both limits were computed in unsigned int. MaxCacheSizeForEachFile 4096 ( MB ) times 1024*1024 is 2^32 , which
+  //wraps to 0 , so every file was "too big" and caching silently stopped ( 4097 wrapped to 1 MB and so on ). The
+  //config parser accepts any positive int , so the products are now formed in 64 bits , where they cannot wrap.
+  unsigned long long perFileLimitBytes = (unsigned long long) (unsigned int) MAX_CACHE_SIZE_FOR_EACH_FILE_IN_MB * 1024ULL * 1024ULL;
+  unsigned long long totalLimitKBytes  = (unsigned long long) (unsigned int) MAX_CACHE_SIZE_IN_MB * 1024ULL;
+  if (perFileLimitBytes<(unsigned long long) additional_mem_to_malloc_in_bytes) { fprintf(stderr,"This file exceedes the maximum cache size for individual files , it will not be cached\n");  return 0;  }
+  if (totalLimitKBytes<(unsigned long long) instance->loaded_cache_items_Kbytes+additional_mem_to_malloc_in_bytes/1024)  { fprintf(stderr,"We have reached the soft cache limit of %d MB\n",MAX_CACHE_SIZE_IN_MB);  return 0; }
   return 1;
 }
 
@@ -456,11 +461,13 @@ int SetUsernameAndPassword(struct AmmServer_Instance * instance,char * username,
 
   int result=encodeToBase64(mixed_string,strlen(mixed_string),base64pass,pass_size*2);
   if (result)
-   { fprintf(stderr,"\nUsername and Password %s converted to %s \n",mixed_string,base64pass);
+   { //FIX : this used to print "user:password" and its base64 form to stderr , which daemon setups redirect to log
+     //files that are far more readable than the configuration. Only the fact that protection is now on is reported.
+     fprintf(stderr,"\nHTTP Basic authentication enabled for user `%s`\n",(username!=0) ? username : "");
      AssignStr(&instance->settings.BASE64PASSWORD,base64pass);
      instance->settings.PASSWORD_PROTECTION=1;
    } else
-   { fprintf(stderr,"\nCould not encode Username and Password %s \n",mixed_string); }
+   { fprintf(stderr,"\nCould not encode the HTTP Basic authentication credentials\n"); } //FIX : same , no plaintext
 
    safeFree(mixed_string,mixedStringSize);
    safeFree(base64pass  ,base64passSize);

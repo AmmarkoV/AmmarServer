@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -253,8 +254,19 @@ char * astringReadFileToMemory(const char * filename,unsigned int *length )
     }
 
     // obtain file size:
-    fseek (pFile , 0 , SEEK_END);
-    unsigned long lSize = ftell (pFile);
+    //FIX : same bug as AmmClient_ReadFileToMemory , fseek/ftell were unchecked. On a pipe or FIFO ftell returns -1 , so
+    //lSize became ULONG_MAX , lSize+1 wrapped to 0 , malloc(0) succeeded and fread was asked for ULONG_MAX bytes into
+    //that tiny block ( on Linux the kernel happens to refuse a read() that large , other platforms overflow ). A size
+    //that does not fit the unsigned int *length is refused instead of truncated.
+    if (fseek (pFile , 0 , SEEK_END)!=0) { fprintf(stderr,RED "Could not seek in file %s ( not a regular file ? )\n" NORMAL,filename); fclose(pFile); return 0; }
+    long fileSize = ftell (pFile);
+    if ( (fileSize<0) || ((unsigned long) fileSize>=(unsigned long) UINT_MAX) )
+    {
+        fprintf(stderr,RED "Could not determine a usable size for file %s \n" NORMAL,filename);
+        fclose(pFile);
+        return 0;
+    }
+    unsigned long lSize = (unsigned long) fileSize;
     rewind (pFile);
 
     // allocate memory to contain the whole file:

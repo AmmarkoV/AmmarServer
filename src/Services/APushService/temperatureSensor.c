@@ -24,7 +24,10 @@ int logTemperature(
  if (fp!=0)
  {
    time_t clock = time(NULL);
-   struct tm * ptm = localtime ( &clock ); //gmtime
+   //FIX : localtime/gmtime return a pointer to one static struct tm shared by every thread , another client thread converting a time between this call and the reads below overwrote it ; the _r version fills a struct of our own.
+   struct tm ptmStorage={0};
+   struct tm * ptm = localtime_r(&clock,&ptmStorage); //gmtime
+   if (ptm==0) { ptm=&ptmStorage; } //An unrepresentable time leaves the zeroed struct
    fprintf(fp,"%s|",deviceID);
    fprintf(fp,"%lld|%u|%u|%u|%u|%u|%u|",(long long) clock,ptm->tm_mday,1+ptm->tm_mon,EPOCH_YEAR_IN_TM_YEAR+ptm->tm_year,ptm->tm_hour,ptm->tm_min,ptm->tm_sec);
    fprintf(fp,"%0.2f|%0.2f|%u\n",temperature,humidity,alarmed);
@@ -90,7 +93,10 @@ int temperatureSensorTestCallback(
      updateDeviceHeartbeat(device,0,temperature,humidity);
 
      time_t clock = time(NULL);
-     struct tm * ptm = localtime ( &clock ); //gmtime
+     //FIX : localtime/gmtime return a pointer to one static struct tm shared by every thread , another client thread converting a time between this call and the reads below overwrote it ; the _r version fills a struct of our own.
+     struct tm ptmStorage={0};
+     struct tm * ptm = localtime_r(&clock,&ptmStorage); //gmtime
+     if (ptm==0) { ptm=&ptmStorage; } //An unrepresentable time leaves the zeroed struct
 
      char message[512];
      snprintf(
@@ -159,7 +165,10 @@ int temperatureSensorAlarmCallback(struct deviceObject *device, struct AmmServer
   if (isDeviceAutheticated(device->deviceID,device->devicePublicKey))
        {
            time_t clock = time(NULL);
-           struct tm * ptm = localtime ( &clock ); //gmtime
+           //FIX : localtime/gmtime return a pointer to one static struct tm shared by every thread , another client thread converting a time between this call and the reads below overwrote it ; the _r version fills a struct of our own.
+           struct tm ptmStorage={0};
+           struct tm * ptm = localtime_r(&clock,&ptmStorage); //gmtime
+           if (ptm==0) { ptm=&ptmStorage; } //An unrepresentable time leaves the zeroed struct
 
            if ( (temperature<=LOW_TEMPERATURE) || (temperature>=HIGH_TEMPERATURE) )
            {
@@ -249,7 +258,10 @@ int getAFastAndRecentGraph(
 {
  int haveANewGraph=0;
  time_t clock = time(NULL);
- struct tm * ptm = localtime( &clock );  //gmtime
+ //FIX : localtime/gmtime return a pointer to one static struct tm shared by every thread , another client thread converting a time between this call and the reads below overwrote it ; the _r version fills a struct of our own.
+ struct tm ptmStorage={0};
+ struct tm * ptm = localtime_r(&clock,&ptmStorage);  //gmtime
+ if (ptm==0) { ptm=&ptmStorage; } //An unrepresentable time leaves the zeroed struct
 
  if (
        (clock - device->info.graphs[sensorBufferID].lastGraphTime > TIME_IN_SECONDS_BETWEEN_GRAPHS) ||

@@ -78,61 +78,60 @@ int CreateCompressedVersionofCachedResource(struct AmmServer_Instance * instance
 
   #if ENABLE_COMPRESSION
   //When compression is disabled we shouldn't link with -lz so we remove all calls to zlib stuff ( they are marked with a ZLIB CALL ) ..!
+  /*
+   FIX : this block did not compile , so ENABLE_COMPRESSION=1 could not be built at all. It used the old cache_item
+   names ( mem , filesize , compressed_mem , compressed_mem_filesize ) instead of content , contentSize ,
+   compressedContent and compressedContentSize , and a WeCanCommitMoreMemoryForCaching that no longer exists
+   ( instance_WeCanCommitMoreMemory replaced it ). The two mallocs were also unchecked , and the realloc accounting
+   counted the new size as allocated before subtracting the estimate , so it under-reported only if nothing raced.
+  */
+  uLong sourceSize = (uLong) *cache[index].contentSize;
+  unsigned long initial_compressed_buffer_filesize_estimation = compressBound(sourceSize); /*!ZLIB CALL!*/
 
-  unsigned long initial_compressed_buffer_filesize_estimation = compressBound( (uLongf) *cache[index].filesize); /*!ZLIB CALL!*/
+  if (!instance_WeCanCommitMoreMemory(instance,initial_compressed_buffer_filesize_estimation)) { return 0; }
 
-  if (!WeCanCommitMoreMemoryForCaching(instance,initial_compressed_buffer_filesize_estimation)) { return 0; }
-
-
-  //Second job is to prepare the compressed memory block , we clean it up and allocate an unsigned long ..!
-  cache_CountMemoryUsageAllocateOperation(instance,initial_compressed_buffer_filesize_estimation);
-  cache[index].compressed_mem = (char * ) malloc(sizeof (char) * ( initial_compressed_buffer_filesize_estimation ));
+  char * compressed = (char * ) malloc(sizeof (char) * ( initial_compressed_buffer_filesize_estimation ));
+  unsigned long * compressedSize = (unsigned long * ) malloc(sizeof (unsigned long));
+  if ( (compressed==0) || (compressedSize==0) )
+  {
+    fprintf(stderr,"Compressed buffer was not created , Insufficient memory..\n");
+    free(compressed);
+    free(compressedSize);
+    return 0;
+  }
   //We dont need to clear this buffer , it is a waste of time .. It will get filled in one step , so lets conserve CPU time..
 
-  //First to prepare the memory length holder , we clean it up and allocate an unsigned long ..!
-  cache[index].compressed_mem_filesize = (unsigned long * ) malloc(sizeof (unsigned long));
-  *cache[index].compressed_mem_filesize = initial_compressed_buffer_filesize_estimation;
-
-
-
-
+  uLongf destinationSize = (uLongf) initial_compressed_buffer_filesize_estimation;
   int res=compress2( /*!ZLIB CALL!*/
-                     (Bytef*)  cache[index].compressed_mem, //Destination *Compressed* file
-                     (uLongf*) cache[index].compressed_mem_filesize, //Destination filesize (this will change so we pass a pointer)..
-                     (Bytef*)  cache[index].mem,  //Source UNCompressed file
-                     (uLongf)  *cache[index].filesize, //Source filesize ( this wont change so we pass it by value )
-                     compression_level); //The compression level ( this needs some thought..! )
+                     (Bytef*) compressed,                 //Destination *Compressed* file
+                     &destinationSize,                    //Destination filesize (this will change so we pass a pointer)..
+                     (const Bytef*) cache[index].content, //Source UNCompressed file
+                     sourceSize,                          //Source filesize ( this wont change so we pass it by value )
+                     (int) compression_level);            //The compression level ( this needs some thought..! )
   if (Z_OK==res)
    {
+     unsigned long usedSize = (unsigned long) destinationSize;
      //If compression was a success we probably used less memory than what we thought we would before the procedure..
-     //It could be the case that a realloc would help us use less system memory which will improve performance..
      //In case that the saved memory is less than a preset number of bytes it may not be worth it to make the realloc call..!
-     if (REALLOC_TO_SAVE_MORE_THAN_THIS_NUMBER_BYTES<initial_compressed_buffer_filesize_estimation-*cache[index].compressed_mem_filesize)
+     if ( (usedSize>0) && (REALLOC_TO_SAVE_MORE_THAN_THIS_NUMBER_BYTES<initial_compressed_buffer_filesize_estimation-usedSize) )
      {
-      char * better_fit = (char*) realloc ( cache[index].compressed_mem , *cache[index].compressed_mem_filesize );
-      if (better_fit!=0) { cache[index].compressed_mem=better_fit;
-                           cache_CountMemoryUsageAllocateOperation(instance,*cache[index].compressed_mem_filesize); // We subtract the freed bytes as a second operation to take care of race conditions..!
-                           cache_CountMemoryUsageFreeOperation(instance,initial_compressed_buffer_filesize_estimation);
-                         }
+      char * better_fit = (char*) realloc ( compressed , usedSize );
+      if (better_fit!=0) { compressed=better_fit; }
      }
+     *compressedSize = usedSize;
+     cache_CountMemoryUsageAllocateOperation(instance,usedSize);
+     cache[index].compressedContentSize = compressedSize;
+     cache[index].compressedContent     = compressed;
      //Finally , very important , never forget to mark the operation as successfull!
-      return_value = 1;
-     //-----------------------------
+     return_value = 1;
    } else
-  if ( Z_BUF_ERROR==res )  { fprintf(stderr,"Compressed buffer was not created , The created buffer ( %lu bytes ) was not large enough to hold the compressed data.\n",initial_compressed_buffer_filesize_estimation); } else
-  if ( Z_MEM_ERROR == res) { fprintf(stderr,"Compressed buffer was not created , Insufficient memory..\n"); } else
-  if ( Z_STREAM_ERROR == res ) { fprintf(stderr,"Compressed buffer was not created , The compression level was not Z_DEFAULT_LEVEL, or was not between 0 and 9...\n"); }
-
-
-  if (!return_value)
-  { //Compression failed so we will now free our buffers..!
-
-     cache_CountMemoryUsageFreeOperation(instance,initial_compressed_buffer_filesize_estimation); //A failed return_value ( compression ) means we still have our initial buffer , so we free the initial number of bytes..!
-     free(cache[index].compressed_mem_filesize);
-     free(cache[index].compressed_mem);
-
-     cache[index].compressed_mem_filesize=0;
-     cache[index].compressed_mem=0;
+  {
+   if ( Z_BUF_ERROR==res )  { fprintf(stderr,"Compressed buffer was not created , The created buffer ( %lu bytes ) was not large enough to hold the compressed data.\n",initial_compressed_buffer_filesize_estimation); } else
+   if ( Z_MEM_ERROR == res) { fprintf(stderr,"Compressed buffer was not created , Insufficient memory..\n"); } else
+   if ( Z_STREAM_ERROR == res ) { fprintf(stderr,"Compressed buffer was not created , The compression level was not Z_DEFAULT_LEVEL, or was not between 0 and 9...\n"); }
+   //Compression failed so we will now free our buffers..!
+   free(compressedSize);
+   free(compressed);
   }
   #endif
 

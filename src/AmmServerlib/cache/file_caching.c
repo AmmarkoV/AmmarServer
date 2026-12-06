@@ -308,9 +308,12 @@ int cache_LoadResourceFromDisk(struct AmmServer_Instance * instance,const char *
       fprintf(stderr,"File size:                %lld bytes\n", (long long) statBuf.st_size);
 
       lSize = (unsigned long) statBuf.st_size;
-      fprintf(stderr,"Last status change:       %s", ctime(&statBuf.st_ctime));
-      fprintf(stderr,"Last file access:         %s", ctime(&statBuf.st_atime));
-      fprintf(stderr,"Last file modification:   %s", ctime(&statBuf.st_mtime));
+      //FIX : ctime() formats into one static buffer shared by all threads , so two threads caching files at the same time
+      //could print each other's dates ( or a torn mix ). ctime_r needs a buffer of at least 26 bytes.
+      char timeBuffer[64];
+      fprintf(stderr,"Last status change:       %s", (ctime_r(&statBuf.st_ctime,timeBuffer)!=0) ? timeBuffer : "?\n");
+      fprintf(stderr,"Last file access:         %s", (ctime_r(&statBuf.st_atime,timeBuffer)!=0) ? timeBuffer : "?\n");
+      fprintf(stderr,"Last file modification:   %s", (ctime_r(&statBuf.st_mtime,timeBuffer)!=0) ? timeBuffer : "?\n");
       cache[*index].modification_time=statBuf.st_mtime;
 
      //We check if the file size is ok with our configuration limits
@@ -410,7 +413,10 @@ int cache_AddFile(struct AmmServer_Instance * instance,const char * filename,uns
    //Save modification time..! These are not used yet.. !
    if (last_modification!=0)
    {
-    struct tm * ptm = gmtime ( &last_modification->st_mtime ); //This is not a particularly thread safe call , must add a mutex or something here..!
+    //FIX : localtime/gmtime return a pointer to one static struct tm shared by every thread , another client thread converting a time between this call and the reads below overwrote it ; the _r version fills a struct of our own.
+    struct tm ptmStorage={0};
+    struct tm * ptm = gmtime_r(&last_modification->st_mtime,&ptmStorage);
+    if (ptm==0) { ptm=&ptmStorage; } //An unrepresentable time leaves the zeroed struct
     cache[*index].modification.hour=ptm->tm_hour;
     cache[*index].modification.minute=ptm->tm_min;
     cache[*index].modification.second=ptm->tm_sec;
@@ -537,7 +543,10 @@ int cache_RemoveResource(struct AmmServer_Instance * instance,unsigned int index
        {
           free(cache[i].compressedContent);
           cache[i].compressedContent=0;
-          if ( cache[i].contentSize != 0 ) { instance_CountFreeOP(instance,*cache[i].compressedContentSize); } //If we have a filesize we subtract it from the cache malloc counter
+          //FIX : this tested cache[i].contentSize and then dereferenced compressedContentSize. contentSize has already been
+          //freed and zeroed just above , so the compressed bytes were never subtracted from the cache counter , and in an
+          //entry where only contentSize was set it would have dereferenced a NULL compressedContentSize.
+          if ( cache[i].compressedContentSize != 0 ) { instance_CountFreeOP(instance,*cache[i].compressedContentSize); } //If we have a filesize we subtract it from the cache malloc counter
        }
       if ( cache[i].compressedContentSize != 0 )
        {

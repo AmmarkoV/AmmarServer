@@ -331,7 +331,11 @@ enum AmmServer_JSONFieldResult AmmServer_JSONGetStringField(
   p.outSize=outSize;
 
   *outLength=0;
-  out[0]=0;
+  //FIX : out[0] and out[outSize-1] were written unconditionally , so outSize==0 ( a caller only asking how long
+  //the value is , or one whose buffer arithmetic reached 0 ) wrote one byte before or at the start of a buffer it
+  //does not own , and out[outSize-1] became out[0xFFFFFFFF]. With no room nothing is written at all , the parser
+  //itself only stores bytes below outSize , and *outLength still reports the length the value needs.
+  if ( (out!=0) && (outSize>0) ) { out[0]=0; } else { outSize=0; p.outSize=0; }
 
   if ( (doc==0) || (docLength==0) ) { return AMMSERVER_JSON_MALFORMED; }
 
@@ -346,7 +350,8 @@ enum AmmServer_JSONFieldResult AmmServer_JSONGetStringField(
   if ( (!p.found) || (!p.foundIsString) ) { return AMMSERVER_JSON_FIELD_NOT_A_STRING; }
 
   *outLength = p.outLength;
-  if (p.outLength < outSize) { out[p.outLength]=0; } else { out[outSize-1]=0; }
+  if (outSize>0) //FIX : see above , no terminator without room for one
+   { if (p.outLength < outSize) { out[p.outLength]=0; } else { out[outSize-1]=0; } }
 
   return AMMSERVER_JSON_FIELD_OK;
 }
@@ -427,8 +432,9 @@ static int GetStringFieldCanonical(const char * doc,unsigned int docLength,const
   unsigned int textLength = docLength-fieldLength-7;
   if (JSONTextNeedsEscaping(text,textLength)) { return 0; }
 
-  memcpy(out,text,(textLength<outSize) ? textLength : outSize);
   *outLength = textLength;
+  if (outSize==0) { return 1; } //FIX : nowhere to copy to ( see AmmServer_JSONGetStringField ) , only the length
+  memcpy(out,text,(textLength<outSize) ? textLength : outSize);
   if (textLength<outSize) { out[textLength]=0; } else { out[outSize-1]=0; }
   return 1;
 }

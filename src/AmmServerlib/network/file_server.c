@@ -311,7 +311,17 @@ int TransmitFileToSocket(
         if (instance->statistics.filesCurrentlyOpen>0) { --instance->statistics.filesCurrentlyOpen; }  //Count the closed file
         return 0;
       }
-      unsigned long lSize = ftell (pFile);
+      //FIX : ftell's -1 failure was taken as a size of ULONG_MAX and then used for the range checks and the
+      //Content-Length header. It is treated like the fseek failure above.
+      long fileSize = ftell (pFile);
+      if (fileSize<0)
+      {
+        errorID(ASV_ERROR_COULD_NOT_FIND_FILESIZE);
+        fclose(pFile);
+        if (instance->statistics.filesCurrentlyOpen>0) { --instance->statistics.filesCurrentlyOpen; }  //Count the closed file
+        return 0;
+      }
+      unsigned long lSize = (unsigned long) fileSize;
       //-------------------------------------------------------
 
     if ( (end_at_byte!=0) && (lSize<end_at_byte) )

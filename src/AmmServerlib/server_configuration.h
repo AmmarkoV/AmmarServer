@@ -152,7 +152,12 @@ extern unsigned int MAX_CLIENT_PRESPAWNED_THREADS;
 #define ENABLE_AUTOMATIC_CONFIGURATION_LOADING 1
 
 /** @brief Enable Compression using ZLib , this increases CPU usage , code surface , requires the zlib library to be linked , but on the other hand conserves bandwidth and memory */
+//FIX : turning this on used to break the build , file_compression.c still used cache field names that were renamed long
+//ago. It compiles again , it needs -lz added to target_link_libraries ( src/AmmServerlib/CMakeLists.txt ). The guard
+//lets a build turn it on with -DENABLE_COMPRESSION=1 without editing this file.
+#ifndef ENABLE_COMPRESSION
 #define ENABLE_COMPRESSION 0 //Compression doesn't work all that well yet
+#endif
 
 /** @brief Enable Compression for dynamic content , this can be tuned per dynamic resource , but this is a global switch for all nodes
            This generally doesnt seem like a very good idea unless you have a dynamic html file of 20KB+ with very rare changes to compensate for the overhead */
@@ -250,7 +255,9 @@ extern int MAX_SESSIONS;
 
 
 /**  @brief Max size of a log file before it gets compressed..!*/
-#define COMPRESS_LOG_FILE_AFTER_THIS_SIZE 10 * /*MB*/ 1024 * 1027
+//FIX : this read 10 * 1024 * 1027 ( a typo for 1024 , so 10.03MB instead of 10MB ) and had no parentheses , so any use
+//other than a plain comparison ( for example dividing by it ) would have bound to only part of the product.
+#define COMPRESS_LOG_FILE_AFTER_THIS_SIZE (10 * /*MB*/ 1024 * 1024)
 
 /**  @brief Number of accesses between log checks..!*/
 #define POLL_LOG_SIZES_EVERY_X_ACCESSES 200

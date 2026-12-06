@@ -156,7 +156,11 @@ char DirectoryExistsAmmServ(const char* dirpath )
 int GetContentTypeForExtension(const char * theextension,char * content_type,unsigned int contentTypeLength)
 {
   //fprintf(stderr,"Resolving Extension %s , length %u \n",theextension,theextensionLength );
-  if (contentTypeLength<29)
+  //FIX : the longest type written below is "application/x-shockwave-flash" , 29 characters plus the NUL is 30 bytes.
+  //The check used to be <29 , so a 29 byte buffer passed it and the strcpy then wrote its terminator one byte past
+  //the end. Every caller passes 128 or MAX_CONTENT_TYPE today , so it was latent , but the guard exists for exactly
+  //the caller that does not.
+  if (contentTypeLength<30)
   {
     errorID(ASV_ERROR_CALL_WITHOUT_ENOUGH_INPUT);
     fprintf(stderr,"GetContentTypeForExtension called with a very small buffer ( %u bytes )  \n",contentTypeLength );

@@ -34,6 +34,7 @@ if [ "$BUILD" = "1" ]; then
   "$SCRIPT_DIR/build_static.sh" "$BUILD_DIR/tests" -O2 || exit 1
   # tests/unit/HashMapTester is only a cmake target with DO_TEST_COVERAGE , so build it here against the library
   gcc -O2 -w -o "$BUILD_DIR/tests/testHashMap" "$SCRIPT_DIR/unit/HashMapTester/testHashMap.c" -L"$LIBRARY_DIR" -lAmmarServer -lpthread || exit 1
+  gcc -O2 -w -o "$BUILD_DIR/tests/testLibrary" "$SCRIPT_DIR/unit/LibraryTester/testLibrary.c" -L"$LIBRARY_DIR" -lAmmarServer -lpthread || exit 1
 fi
 
 # name:binary , run from the repository root , exit code 0 = pass
@@ -41,6 +42,7 @@ C_UNIT_TESTS=(
   "hashmap-regressions:$REPO_ROOT/src/Hashmap/testhashmap"
   "csvparser-regressions:$REPO_ROOT/src/CSVParser/testcsv"
   "unit-hashmap:$BUILD_DIR/tests/testHashMap"
+  "unit-library:$BUILD_DIR/tests/testLibrary"
   "filetostring:$REPO_ROOT/src/FileToString/testFileToString.sh"
   "stringescapefile:$REPO_ROOT/src/StringEscapeFile/testStringEscapeFile.sh"
   "ammcaptcha:$REPO_ROOT/src/AmmCaptcha/testammcaptcha"

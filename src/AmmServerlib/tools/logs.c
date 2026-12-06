@@ -6,10 +6,15 @@
 #include <sys/syscall.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <string.h>
+#include <spawn.h>
+#include <sys/wait.h>
 // --------------------------------------------
 #include "logs.h"
 #include "http_tools.h"
 #include "../server_configuration.h"
+
+extern char ** environ; //For posix_spawnp , see rotateLogIfNeeded
 
 
 
@@ -147,36 +152,74 @@ void warning(const char * msg)
 }
 
 
-int compressLog(const char * filename,unsigned int accessTimes)
+/*
+ FIX : compressLog used to build "mv %s %s.%u && gzip -f %s.%u && rm %s.%u" from the log path and run it with system() ,
+ called from LogAppend while that shard's mutex was held :
+  - system() hands the string to /bin/sh , so a log path ( it comes from the configuration ) with a space , ; , $ or
+    a quote in it was split or ran as commands.
+  - gzip of a 10MB log takes a noticeable fraction of a second , every client thread logging to that shard waited on
+    the mutex for all of it , and system() blocks SIGCHLD and ignores SIGINT/SIGQUIT in the calling process meanwhile.
+ Now the only step taken under the mutex is a rename() ( atomic and instant , and it is what has to be serialized with
+ the writers ) , the gzip runs afterwards , in the background , exec'ed straight from an argv with no shell , and is
+ reaped by a detached helper thread so it does not linger as a zombie.
+*/
+
+//Caller holds the shard's mutex. Moves a log that grew past COMPRESS_LOG_FILE_AFTER_THIS_SIZE out of the way to
+//filename.N ( the first N for which neither filename.N nor filename.N.gz exists ) and returns 1 with that path in
+//rotatedFilename , the caller compresses it with compressRotatedLogInBackground() once it has released the mutex.
+static int rotateLogIfNeeded(const char * filename,unsigned int accessTimes,char * rotatedFilename,unsigned int rotatedFilenameSize)
 {
   if (accessTimes%POLL_LOG_SIZES_EVERY_X_ACCESSES!=0) { return 0; } //Skip this most of the time
   if (FileSizeAmmServ(filename) < COMPRESS_LOG_FILE_AFTER_THIS_SIZE) { return 0; } //Skip this if the file is not big enough
 
- //Ok , lets compress..
-  char filenameToTest[2048]={0};
+  char compressedName[MAX_FILE_PATH+32];
   unsigned int i=1;
-  while (i<100000)
+  for (i=1; i<100000; i++)
   {
-   snprintf(filenameToTest,2048,"%s.%u.gz",filename,i);
-   if (!FileExistsAmmServ(filenameToTest))
+   snprintf(compressedName,sizeof(compressedName),"%s.%u.gz",filename,i);
+   if (snprintf(rotatedFilename,rotatedFilenameSize,"%s.%u",filename,i)>=(int) rotatedFilenameSize) { return 0; }
+   //A .N still there is one whose gzip has not finished ( or failed ) , it is not free either
+   if ( (!FileExistsAmmServ(compressedName)) && (!FileExistsAmmServ(rotatedFilename)) )
    {
-     //The last part ( rm %s.%u ) is not needed with regular gzip since it removes the source file ,
-     //however it does not hurt to exist to make sure nothing remains that can screw up things..
-     snprintf(filenameToTest,2048,"mv %s %s.%u && gzip -f %s.%u && rm %s.%u",filename,filename,i,filename,i,filename,i);
-     i=system(filenameToTest);
-     if (i==0)
-     {
-      fprintf(stderr,"Succeeded compacting log file %s \n",filename);
-      return 1;
-     } else
-     {
-      fprintf(stderr,"Failed to compact log file %s \n",filename);
-      return 0;
-     }
+     if (rename(filename,rotatedFilename)==0) { return 1; }
+     fprintf(stderr,"Failed to rotate log file %s ( %s )\n",filename,strerror(errno));
+     return 0;
    }
-    ++i;
   }
  return 0;
+}
+
+static void * gzipRotatedLogThread(void * ptr)
+{
+  char * rotatedFilename = (char*) ptr;
+  char * argv[] = { (char*) "gzip", (char*) "-f", (char*) "--", rotatedFilename, 0 };
+  pid_t pid=0;
+  int spawnResult = posix_spawnp(&pid,"gzip",0,0,argv,environ);
+  if (spawnResult!=0)
+  {
+    fprintf(stderr,"Could not run gzip to compact log file %s ( %s ) , it is left uncompressed\n",rotatedFilename,strerror(spawnResult));
+  } else
+  {
+    int status=0;
+    while ( (waitpid(pid,&status,0)<0) && (errno==EINTR) ) { }
+    if ( (WIFEXITED(status)) && (WEXITSTATUS(status)==0) ) { fprintf(stderr,"Succeeded compacting log file %s \n",rotatedFilename); } else
+                                                           { fprintf(stderr,"Failed to compact log file %s \n",rotatedFilename); }
+  }
+  free(rotatedFilename);
+  return 0;
+}
+
+//Call WITHOUT holding a shard mutex
+static void compressRotatedLogInBackground(const char * rotatedFilename)
+{
+  char * copy = strdup(rotatedFilename);
+  if (copy==0) { return; } //The rotated log simply stays uncompressed
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr,PTHREAD_CREATE_DETACHED);
+  if (pthread_create(&t,&attr,gzipRotatedLogThread,copy)!=0) { gzipRotatedLogThread(copy); } //No thread , do it here
+  pthread_attr_destroy(&attr);
 }
 
 
@@ -262,18 +305,21 @@ static int LogAppend(struct LogShard * shards,pthread_mutex_t * mutexes,const ch
     char shardFilename[MAX_FILE_PATH];
     GetShardedLogFilename(baseFilename,shardID,shardFilename,sizeof(shardFilename));
 
+    char rotatedFilename[MAX_FILE_PATH+32];
+    int rotated=0;
+    int result=0;
     if ( shard->polls % POLL_LOG_SIZES_EVERY_X_ACCESSES == 0 )
     {
-        //compressLog may rename/gzip this file from under us , so write out and release our handle to it before
+        //rotateLogIfNeeded may rename this file from under us , so write out and release our handle to it before
         //calling it and let it get lazily reopened ( against the fresh file ) right below
         CloseLogShard(shard);
-        compressLog(shardFilename,shard->polls);
+        rotated=rotateLogIfNeeded(shardFilename,shard->polls,rotatedFilename,sizeof(rotatedFilename));
     }
 
     if (!shard->isOpen)
     {
         shard->fd = open(shardFilename,O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC,0666);
-        if (shard->fd<0) { pthread_mutex_unlock(&mutexes[shardID]); return 0; }
+        if (shard->fd<0) { goto unlockAndCompress; }
         shard->isOpen=1;
     }
 
@@ -302,7 +348,7 @@ static int LogAppend(struct LogShard * shards,pthread_mutex_t * mutexes,const ch
         //A single line longer than the whole buffer gets cut , but still ends in '\n'
         if ( (length>=0) && ((unsigned int) length>=room) ) { length=(int) room-1; shard->buffer[length-1]='\n'; }
     }
-    if (length<0) { pthread_mutex_unlock(&mutexes[shardID]); return 0; }
+    if (length<0) { goto unlockAndCompress; }
 
     if (shard->used==0) { shard->oldestUnwritten=now; }
     shard->used += (unsigned int) length;
@@ -310,9 +356,13 @@ static int LogAppend(struct LogShard * shards,pthread_mutex_t * mutexes,const ch
 
     //See LOG_LINE_BUFFERED / LOG_MAX_UNWRITTEN_SECONDS ( server_configuration.h ) for when lines leave the buffer
     if ( (LOG_LINE_BUFFERED) || (now - shard->oldestUnwritten >= LOG_MAX_UNWRITTEN_SECONDS) ) { WriteOutLogShard(shard); }
+    result=1;
 
+unlockAndCompress:
     pthread_mutex_unlock(&mutexes[shardID]);
-    return 1;
+    //FIX : the slow part of log rotation now happens here , after the shard mutex is released ( see rotateLogIfNeeded )
+    if (rotated) { compressRotatedLogInBackground(rotatedFilename); }
+    return result;
 }
 
 int AccessLogAppend(const char * IP,const char * DateStr,const char * Request,unsigned int ResponseCode,unsigned long ResponseLength,const char * Location,const char * Useragent)

@@ -61,7 +61,8 @@ struct AmmServer_RH_Context stats={0};
 void * prepare_stats_content_callback(struct AmmServer_DynamicRequest  * rqst)
 {
   time_t t = time(NULL);
-  struct tm tm = *localtime(&t);
+  //FIX : localtime/gmtime return a pointer to one static struct tm shared by every thread , another client thread converting a time between this call and the reads below overwrote it ; the _r version fills a struct of our own.
+  struct tm tm={0}; localtime_r(&t,&tm);
 
   fprintf(stderr,"Trying to write dynamic request to %p , max size %lu \n",rqst->content , rqst->MAXcontentSize);
 

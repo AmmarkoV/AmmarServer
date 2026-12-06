@@ -514,8 +514,9 @@ static void releaseFreshThreadSlot(struct AmmServer_Instance * instance , struct
   //STARTED-STOPPED creep upwards until fresh threads are refused for good , so this has to be atomic.
   __atomic_fetch_add(&instance->CLIENT_THREADS_STOPPED,1,__ATOMIC_SEQ_CST);
 
-  //This should make the thread release all of its resources (?)
-  pthread_detach(pthread_self());
+  //FIX : this used to call pthread_detach(pthread_self()) a second time , the thread had already detached itself
+  //when it started ( see ServeClientAfterUnpackingThreadMessage ). Detaching a thread that is already detached is
+  //undefined behaviour , glibc returns EINVAL at best. The single detach now happens at thread start.
 }
 
 int ServeClientInternal(struct AmmServer_Instance * instance , struct HTTPTransaction * transaction)
@@ -621,7 +622,12 @@ void * ServeClientAfterUnpackingThreadMessage(void * ptr)
 
   if (!transaction.prespawnedThreadFlag)
    {
-     int i = pthread_detach(instance->threads_pool[transaction.threadID]);
+     //FIX : this detached instance->threads_pool[threadID] , which is only stored by pthread_create in the spawning
+     //thread , and glibc stores it after the new thread may already be running. A fresh thread that got scheduled
+     //first read a stale or zero pthread_t , and pthread_detach on a bogus pthread_t is undefined ( with glibc a
+     //zero one crashes ) - or it detached the previous , already finished , occupant of the slot. A thread always
+     //knows its own id , and this is the one and only detach of a fresh thread.
+     int i = pthread_detach(pthread_self());
      if (i!=0)
      {
        switch (i)

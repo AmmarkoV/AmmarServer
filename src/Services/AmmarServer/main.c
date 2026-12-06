@@ -113,7 +113,8 @@ void * helloWorld_callback(struct AmmServer_DynamicRequest  * rqst)
 void * prepare_chatbox_content_callback(struct AmmServer_DynamicRequest  * rqst)
 {
   time_t t = time(NULL);
-  struct tm tm = *localtime(&t);
+  //FIX : localtime/gmtime return a pointer to one static struct tm shared by every thread , another client thread converting a time between this call and the reads below overwrote it ; the _r version fills a struct of our own.
+  struct tm tm={0}; localtime_r(&t,&tm);
 
   //No range check but since everything here is static max_stats_size should be big enough not to segfault with the strcat calls!
   snprintf(rqst->content,rqst->MAXcontentSize,"<html><head><title>A dead simple file based ChatBox</title></head><body><center><iframe src=\"chat.html\" width=700 height=500>This Browser does not support frames</iframe><br><hr><br>");
@@ -174,7 +175,8 @@ void * prepare_chatbox_content_callback(struct AmmServer_DynamicRequest  * rqst)
 void * prepare_stats_content_callback(struct AmmServer_DynamicRequest  * rqst)
 {
   time_t t = time(NULL);
-  struct tm tm = *localtime(&t);
+  //FIX : localtime/gmtime return a pointer to one static struct tm shared by every thread , another client thread converting a time between this call and the reads below overwrote it ; the _r version fills a struct of our own.
+  struct tm tm={0}; localtime_r(&t,&tm);
 
   //No range check but since everything here is static max_stats_size should be big enough not to segfault with the strcat calls!
   snprintf(rqst->content,rqst->MAXcontentSize,

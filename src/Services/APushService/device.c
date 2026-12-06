@@ -220,7 +220,10 @@ int checkForDeadDevices(struct deviceList *dl)
    if (dl==0) { return 0; }
 
    time_t clock = time(NULL);
-   struct tm * ptm = localtime( &clock );  //gmtime
+   //FIX : localtime/gmtime return a pointer to one static struct tm shared by every thread , another client thread converting a time between this call and the reads below overwrote it ; the _r version fills a struct of our own.
+   struct tm ptmStorage={0};
+   struct tm * ptm = localtime_r(&clock,&ptmStorage);  //gmtime
+   if (ptm==0) { ptm=&ptmStorage; } //An unrepresentable time leaves the zeroed struct
 
    char message[512];
 

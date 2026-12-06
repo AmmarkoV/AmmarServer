@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <string.h>
+#include <limits.h>
 
 #include "tools.h"
 #include "network.h"
@@ -73,8 +74,20 @@ char * AmmClient_ReadFileToMemory(const char * filename,unsigned int *length)
     }
 
     // obtain file size:
-    fseek (pFile , 0 , SEEK_END);
-    unsigned long lSize = ftell (pFile);
+    //FIX : the results of fseek/ftell were not checked. On a pipe , a FIFO or /dev/stdin ftell fails and returns -1 , which
+    //became lSize=ULONG_MAX , lSize+1 wrapped to 0 , malloc(0) returned a tiny block and fread was then asked for
+    //ULONG_MAX bytes into it. On Linux/glibc only the kernel saved it ( a read() that large fails with EINVAL before
+    //copying anything ) , any libc that reads in smaller pieces overflows the heap with whatever the pipe carries. A
+    //size that does not fit the unsigned int *length is refused too , it used to be silently truncated.
+    if (fseek (pFile , 0 , SEEK_END)!=0) { fprintf(stderr,"Could not seek in file %s ( not a regular file ? )\n",filename); fclose(pFile); return 0; }
+    long fileSize = ftell (pFile);
+    if ( (fileSize<0) || ((unsigned long) fileSize>=(unsigned long) UINT_MAX) )
+    {
+        fprintf(stderr,"Could not determine a usable size for file %s \n",filename);
+        fclose(pFile);
+        return 0;
+    }
+    unsigned long lSize = (unsigned long) fileSize;
     rewind (pFile);
 
     // allocate memory to contain the whole file:

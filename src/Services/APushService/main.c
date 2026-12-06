@@ -118,7 +118,10 @@ void * viewAccountDevicesCallback(struct AmmServer_DynamicRequest  * rqst)
        snprintf(dateString,512," <center>-</center> ");
       } else
       {
-       struct tm * ptm = localtime(&devices.device[i].lastContact); //gmtime
+       //FIX : localtime/gmtime return a pointer to one static struct tm shared by every thread , another client thread converting a time between this call and the reads below overwrote it ; the _r version fills a struct of our own.
+       struct tm ptmStorage={0};
+       struct tm * ptm = localtime_r(&devices.device[i].lastContact,&ptmStorage); //gmtime
+       if (ptm==0) { ptm=&ptmStorage; } //An unrepresentable time leaves the zeroed struct
        snprintf(dateString,512,"%u/%u/%u %02u:%02u:%02u",ptm->tm_mday,1+ptm->tm_mon,EPOCH_YEAR_IN_TM_YEAR+ptm->tm_year,ptm->tm_hour,ptm->tm_min,ptm->tm_sec);
       }
 

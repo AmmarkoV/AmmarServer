@@ -397,8 +397,14 @@ int receiveAndParseIncomingHTTPRequest(struct AmmServer_Instance * instance,stru
     //We need to count our POST header request sizes ( a dechunked body already has them )
     if (!chunkedBodyDecoded)
     {
-      transaction->incomingHeader.POSTrequestBody = transaction->incomingHeader.headerRAW+transaction->incomingHeader.headerRAWHeadSize+1;
-      transaction->incomingHeader.POSTrequestBodySize = transaction->incomingHeader.headerRAWSize-transaction->incomingHeader.headerRAWHeadSize;
+      //FIX : the body starts at headerRAWHeadSize+1 , so it is headerRAWSize-(headerRAWHeadSize+1) bytes long. The size used
+      //to be headerRAWSize-headerRAWHeadSize , one byte more than the body , so every POST body "ended" on the byte after
+      //the received data ( the buffer's NUL terminator , or whatever followed ). The multipart parser and the
+      //urlencoded parser both treated that byte as content. The dechunk path above already counts it correctly.
+      unsigned int bodyStart=transaction->incomingHeader.headerRAWHeadSize+1;
+      transaction->incomingHeader.POSTrequestBody = transaction->incomingHeader.headerRAW+bodyStart;
+      transaction->incomingHeader.POSTrequestBodySize = (transaction->incomingHeader.headerRAWSize>bodyStart) ?
+                                                         transaction->incomingHeader.headerRAWSize-bodyStart : 0;
     }
 
 
