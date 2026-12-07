@@ -194,15 +194,80 @@ class ApiTests:
         self.assertEqual(self.request("GET", "/item/7").body, b'{"item":7}')
 
 
+def websocket_upgrade(key, path="/ws", version="13", connection="keep-alive, Upgrade", key_header="Sec-WebSocket-Key"):
+    return ("GET %s HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: %s\r\n"
+            "%s: %s\r\nSec-WebSocket-Version: %s\r\n\r\n" % (path, connection, key_header, key, version)).encode()
+
+
+def read_until_closed(port, payload, timeout=3.0):
+    import socket
+    sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    try:
+        sock.sendall(payload)
+        data = b""
+        while True:
+            try:
+                chunk = sock.recv(65536)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            data += chunk
+        return data
+    finally:
+        sock.close()
+
+
 class TestApiEpoll(ApiTests, ServerTestCase):
     server_binary = TESTSERVICE_BINARY
     server_first_args = ("-api", "0")
+
+    # The RFC 6455 section 1.3 example : this key must be answered with this accept value
+    KEY = "dGhlIHNhbXBsZSBub25jZQ=="
+    ACCEPT = b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+
+    def test_20_websocket_upgrade_is_handed_over(self):
+        data = read_until_closed(self.port, websocket_upgrade(self.KEY))
+        head, _, rest = data.partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.1 101 Switching Protocols\r\n"), data)
+        self.assertIn(self.ACCEPT, head + b"\r\n")
+        self.assertIn(b"\r\nUpgrade: websocket", head)
+        text = b"ws path=/ws user=tester leftover="
+        self.assertEqual(rest, bytes([0x81, len(text)]) + text)
+
+    def test_21_bytes_after_the_handshake_go_with_the_socket(self):
+        data = read_until_closed(self.port, websocket_upgrade(self.KEY, path="/ws?room=2") + b"FRAMES")
+        self.assertTrue(data.startswith(b"HTTP/1.1 101"), data)
+        self.assertTrue(data.endswith(b"ws path=/ws user=tester leftover=FRAMES"), data)
+
+    def test_22_upgrade_behind_a_served_request(self):
+        data = read_until_closed(self.port, make_request("GET", "/item/3", port=self.port) + websocket_upgrade(self.KEY) + b"X")
+        self.assertIn(b'{"item":3}', data)
+        self.assertIn(b"HTTP/1.1 101", data)
+        self.assertTrue(data.endswith(b"leftover=X"), data)
+
+    def test_23_malformed_upgrades_are_refused(self):
+        for request in (websocket_upgrade(self.KEY, version="8"),
+                        websocket_upgrade(self.KEY, connection="keep-alive"),
+                        websocket_upgrade(self.KEY, key_header="X-Not-The-Key"),
+                        websocket_upgrade("A" * 80)):
+            self.assertTrue(read_until_closed(self.port, request).startswith(b"HTTP/1.1 400"), request)
+
+    def test_24_other_requests_still_reach_the_handler(self):
+        self.assertEqual(self.request("GET", "/ws").status, 404)
+        self.assertEqual(self.request("GET", "/item/9").body, b'{"item":9}')
+        data = read_until_closed(self.port, websocket_upgrade(self.KEY, path="/item/5"))
+        self.assertIn(b'{"item":5}', data)
 
 
 @unittest.skipIf(VALGRIND_LOG_DIR, "valgrind cannot follow io_uring provided buffers ( run_sanitizers.sh covers this )")
 class TestApiUring(ApiTests, ServerTestCase):
     server_binary = TESTSERVICE_BINARY
     server_first_args = ("-api", "1")
+
+    def test_20_no_websocket_hand_over_on_rings(self):
+        data = read_until_closed(self.port, websocket_upgrade("dGhlIHNhbXBsZSBub25jZQ==") , timeout=1.0)
+        self.assertTrue(data.startswith(b"HTTP/1.1 404"), data)
 
 
 if __name__ == "__main__":

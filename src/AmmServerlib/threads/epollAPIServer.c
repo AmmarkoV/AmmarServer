@@ -210,6 +210,44 @@ static int SendApiStatusOnly(struct AmmServer_Instance * instance,struct ApiConn
   return SendApiResponse(instance,conn,response,length,1,connectionIsGone);
 }
 
+//The socket's path asked to become a WebSocket and the handshake checked out : send the 101 , take the socket
+//off this loop and give it to the instance's WebSocket handler , which owns it from then on. The connection
+//struct goes , the descriptor does not. leftover ( the bytes after the handshake , possibly inside conn->in )
+//and rqst are only valid during the callback , so the struct is freed after it returns.
+static void HandOverWebSocket(
+                              struct AmmServer_Instance * instance,
+                              struct ApiConnection * conn,
+                              void * handler,
+                              const struct AmmServer_APIRequest * rqst,
+                              const char * upgrade,
+                              unsigned int upgradeLength,
+                              const char * leftover,
+                              unsigned int leftoverLength
+                             )
+{
+  //A fresh connection's send buffer is empty , so ~130 bytes either go out whole or the peer is gone : there is
+  //no deferring a 101 , since the bytes behind it are no longer ours to order.
+  unsigned int sent=0;
+  while (sent<upgradeLength)
+   {
+     ssize_t res = send(conn->clientsock,upgrade+sent,upgradeLength-sent,MSG_NOSIGNAL|MSG_DONTWAIT);
+     if (res>0) { sent+=(unsigned int) res; continue; }
+     if ( (res<0) && (errno==EINTR) ) { continue; }
+     CloseApiConnection(instance,conn);
+     return;
+   }
+
+  epoll_ctl(instance->accept_epoll_fd,EPOLL_CTL_DEL,conn->clientsock,0);
+
+  void ( *DoCallback) (struct AmmServer_Instance *,const struct AmmServer_APIRequest *,int,const char *,unsigned int,void *) = 0;
+  DoCallback = handler;
+  DoCallback(instance,rqst,conn->clientsock,leftover,leftoverLength,instance->apiWebSocketUserData);
+
+  ApiProtocol_PartialFree(&conn->in);
+  if (conn->out!=0) { free(conn->out); }
+  free(conn);
+}
+
 /**
 * @brief Answer every complete request sitting in buf , and report how much of it was consumed so the caller
 *        can keep the rest for the next read.
@@ -242,13 +280,48 @@ static int ServeBufferedApiRequests(
         return 0;
       }
 
-     //Worked out before serving , not after : ApiProtocol_Serve writes NUL terminators into the request line ,
+     //Worked out before serving , not after : ApiProtocol_Prepare writes NUL terminators into the request line ,
      //so where the next request starts cannot be recovered from it once it has run.
      offset += frame.totalLength;
 
      char * response=0;
      unsigned int failStatus=0;
-     unsigned int responseLength = ApiProtocol_Serve(instance,&frame,&apiResponse,&response,&failStatus);
+     unsigned int responseLength=0;
+     struct AmmServer_APIRequest rqst;
+     struct AmmServer_APIResponse responseToFill;
+
+     if (ApiProtocol_Prepare(&frame,&apiResponse,&rqst,&responseToFill,&failStatus))
+      {
+        //Read once per request : AmmServer_SetAPIWebSocketHandler may run on another thread while this serves ,
+        //and publishes the path and user data before the handler.
+        void * webSocketHandler = __atomic_load_n(&instance->apiWebSocketHandler,__ATOMIC_ACQUIRE);
+        if (webSocketHandler!=0)
+         {
+           char upgrade[API_RESPONSE_HEADER_RESERVE];
+           unsigned int upgradeLength=0;
+           int isUpgrade = ApiProtocol_WebSocketHandshake(&rqst,instance->apiWebSocketPath,upgrade,sizeof(upgrade),&upgradeLength);
+           if (isUpgrade<0)
+            {
+              SendApiStatusOnly(instance,conn,400,connectionIsGone);
+              *consumed=offset;
+              return 0;
+            }
+           if (isUpgrade>0)
+            {
+              //Everything after the handshake is WebSocket frames , and goes with the socket.
+              HandOverWebSocket(instance,conn,webSocketHandler,&rqst,upgrade,upgradeLength,buf+offset,used-offset);
+              *connectionIsGone=1;
+              *consumed=used;
+              return 0;
+            }
+         }
+
+        void ( *DoCallback) (struct AmmServer_APIRequest *,struct AmmServer_APIResponse *) = 0;
+        DoCallback = instance->apiHandler;
+        DoCallback(&rqst,&responseToFill);
+
+        responseLength = ApiProtocol_Finish(&frame,&apiResponse,&rqst,&responseToFill,&response,&failStatus);
+      }
 
      if (responseLength==0)
       {

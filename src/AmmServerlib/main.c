@@ -568,6 +568,42 @@ int AmmServer_SetAPIBatchHandler(struct AmmServer_Instance * instance,void * bat
   return 1;
 }
 
+int AmmServer_SetAPIWebSocketHandler(
+                                     struct AmmServer_Instance * instance,
+                                     const char * path,
+                                     void (*callback)(struct AmmServer_Instance * instance,
+                                                      const struct AmmServer_APIRequest * rqst,
+                                                      int fd,
+                                                      const char * leftover,
+                                                      unsigned int leftoverLength,
+                                                      void * userData),
+                                     void * userData
+                                    )
+{
+  if (instance==0) { return 0; }
+  //Ring sockets are direct descriptors private to their ring ( see uringAPIServer.c ) , there is no fd to hand over.
+  if (instance->apiRingCount>0) { return 0; }
+
+  if (callback==0)
+  {
+    __atomic_store_n(&instance->apiWebSocketHandler,(void*) 0,__ATOMIC_RELEASE);
+    return 1;
+  }
+
+  if ( (path==0) || (path[0]!='/') ) { return 0; }
+  size_t pathLength = strlen(path);
+  if (pathLength>=sizeof(instance->apiWebSocketPath)) { return 0; }
+
+  //The event loop reads the handler with an acquire load and only then the path and user data , so these are
+  //published before the handler is. Changing the path of a handler that is already set is not supported.
+  if (__atomic_load_n(&instance->apiWebSocketHandler,__ATOMIC_ACQUIRE)!=0) { return 0; }
+  memcpy(instance->apiWebSocketPath,path,pathLength+1);
+  instance->apiWebSocketUserData = userData;
+  __atomic_store_n(&instance->apiWebSocketHandler,(void*) callback,__ATOMIC_RELEASE);
+
+  return 1;
+}
+
 int AmmServer_SetAPINotifyFD(struct AmmServer_Instance * instance,int fd,void (*callback)(struct AmmServer_Instance * instance))
 {
   if (instance==0) { return 0; }

@@ -535,6 +535,13 @@ struct AmmServer_Instance
     //ring thread ; the callback is the only place AmmServer_APISendDeferred may be called from.
     int apiNotifyFd;
     void (*apiNotifyCallback)(struct AmmServer_Instance * instance);
+    //Set by AmmServer_SetAPIWebSocketHandler : a GET for apiWebSocketPath that asks to upgrade to a WebSocket is
+    //answered 101 by the epoll transport , which then hands the socket to this callback and forgets it. Written
+    //by the caller's thread and read by the event loop , so the handler pointer is only ever touched atomically
+    //( the path and user data are written before it ).
+    void * apiWebSocketHandler;
+    void * apiWebSocketUserData;
+    char apiWebSocketPath[128];
 };
 
 /** @brief The most requests one call of an API batch handler is given ( see AmmServer_SetAPIBatchHandler ) */
@@ -874,6 +881,45 @@ int AmmServer_SetAPIBatchHandler(struct AmmServer_Instance * instance,void * bat
 * @retval 1=Success,0=Fail
 */
 int AmmServer_SetAPINotifyFD(struct AmmServer_Instance * instance,int fd,void (*callback)(struct AmmServer_Instance * instance));
+
+/**
+* @brief Let one path of an API mode instance upgrade to a WebSocket , and take the upgraded socket over.
+*
+*        A GET for exactly path ( query string aside ) that carries a valid RFC 6455 opening handshake
+*        ( Upgrade: websocket , Connection: upgrade , Sec-WebSocket-Version: 13 and a Sec-WebSocket-Key ) is
+*        answered "101 Switching Protocols" by the server itself , the socket is taken off the event loop and
+*        callback(instance,rqst,fd,leftover,leftoverLength,userData) is called with it , on the event loop thread.
+*        From then on the fd belongs to the callback : the server never reads , writes or closes it again , and
+*        closing it is the callback's job. It is non-blocking with TCP_NODELAY set. leftover is whatever the
+*        client sent after the handshake in the same read ( usually nothing , but a client may pipeline its first
+*        frames ) and has to be fed to the WebSocket parser before anything read from the fd. rqst , leftover
+*        and every pointer in them are only valid until the callback returns , so copy what you need ; the
+*        callback must not block either , as it runs on the thread that serves every other connection.
+*
+*        A request for path that is not an upgrade at all goes to the API handler as usual , and an upgrade that
+*        is malformed ( a wrong version , a missing key ) is answered 400.
+*
+*        Only the epoll transport can hand a socket over : an instance started on io_uring rings keeps its
+*        sockets as ring-private descriptors , so this fails for one.
+*
+* @ingroup core
+* @param instance An AmmarServer Instance started with AmmServer_StartAPI
+* @param path The one request path that upgrades , e.g. "/ws" ; must start with '/' and be under 128 bytes
+* @param callback Receives each upgraded socket , or 0 to stop upgrading ( later upgrades go to the API handler )
+* @param userData Passed back to callback unchanged
+* @retval 1=Success,0=Fail
+*/
+int AmmServer_SetAPIWebSocketHandler(
+                                     struct AmmServer_Instance * instance,
+                                     const char * path,
+                                     void (*callback)(struct AmmServer_Instance * instance,
+                                                      const struct AmmServer_APIRequest * rqst,
+                                                      int fd,
+                                                      const char * leftover,
+                                                      unsigned int leftoverLength,
+                                                      void * userData),
+                                     void * userData
+                                    );
 
 /**
 * @brief Answer a request whose batch handler set response->deferred.

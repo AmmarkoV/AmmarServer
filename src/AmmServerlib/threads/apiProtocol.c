@@ -750,3 +750,135 @@ unsigned int ApiProtocol_Serve(
 
   return ApiProtocol_Finish(frame,buffer,&rqst,&responseToFill,response,failStatus);
 }
+
+/* ------------------------------------------------------------------ the WebSocket opening handshake ---- */
+
+//SHA-1 of at most 119 bytes ( two blocks ) , which is all the handshake ever needs : a key of up to 64 bytes
+//and the 36 byte GUID. RFC 6455 uses it for a fingerprint , not for security , and so does this.
+static unsigned int ApiSHA1Rotate(unsigned int v,int bits) { return (v<<bits)|(v>>(32-bits)); }
+
+static int ApiSHA1Short(const unsigned char * message,unsigned int length,unsigned char digest[20])
+{
+  unsigned char m[128];
+  if (length>sizeof(m)-9) { return 0; }
+  unsigned int total = ((length+8)/64+1)*64;
+  memset(m,0,total);
+  memcpy(m,message,length);
+  m[length] = 0x80;
+  unsigned long long bits = (unsigned long long) length*8;
+  for (int i=0; i<8; i++) { m[total-1-i] = (unsigned char) (bits>>(8*i)); }
+
+  unsigned int h[5] = { 0x67452301u , 0xEFCDAB89u , 0x98BADCFEu , 0x10325476u , 0xC3D2E1F0u };
+  for (unsigned int block=0; block<total; block+=64)
+   {
+     unsigned int w[80];
+     for (int i=0; i<16; i++)
+      { w[i] = (unsigned int) m[block+4*i]<<24 | (unsigned int) m[block+4*i+1]<<16 | (unsigned int) m[block+4*i+2]<<8 | m[block+4*i+3]; }
+     for (int i=16; i<80; i++) { w[i] = ApiSHA1Rotate(w[i-3]^w[i-8]^w[i-14]^w[i-16],1); }
+     unsigned int a=h[0],b=h[1],c=h[2],d=h[3],e=h[4];
+     for (int i=0; i<80; i++)
+      {
+        unsigned int f,k;
+        if (i<20)      { f = (b&c)|((~b)&d);    k = 0x5A827999u; } else
+        if (i<40)      { f = b^c^d;             k = 0x6ED9EBA1u; } else
+        if (i<60)      { f = (b&c)|(b&d)|(c&d); k = 0x8F1BBCDCu; } else
+                       { f = b^c^d;             k = 0xCA62C1D6u; }
+        unsigned int t = ApiSHA1Rotate(a,5)+f+e+k+w[i];
+        e=d; d=c; c=ApiSHA1Rotate(b,30); b=a; a=t;
+      }
+     h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e;
+   }
+  for (int i=0; i<5; i++)
+   {
+     digest[4*i]   = (unsigned char) (h[i]>>24);
+     digest[4*i+1] = (unsigned char) (h[i]>>16);
+     digest[4*i+2] = (unsigned char) (h[i]>>8);
+     digest[4*i+3] = (unsigned char)  h[i];
+   }
+  return 1;
+}
+
+//The 28 characters ( and a NUL ) of the base64 of a 20 byte digest.
+static void ApiBase64Digest(const unsigned char in[20],char out[29])
+{
+  static const char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  unsigned int o = 0;
+  for (unsigned int i=0; i<20; i+=3)
+   {
+     unsigned int v = (unsigned int) in[i]<<16 | (unsigned int) in[i+1]<<8 | ( (i+2<20) ? in[i+2] : 0 );
+     out[o++] = table[(v>>18)&63];
+     out[o++] = table[(v>>12)&63];
+     out[o++] = table[(v>>6)&63];
+     out[o++] = (i+2<20) ? table[v&63] : '=';
+   }
+  out[o] = 0;
+}
+
+//Whether a comma separated header value lists token , case ignored ( "keep-alive, Upgrade" lists "upgrade" ).
+static int ApiHeaderHasToken(const char * value,unsigned int length,const char * token)
+{
+  if (value==0) { return 0; }
+  unsigned int tokenLength = strlen(token);
+  unsigned int i = 0;
+  while (i<length)
+   {
+     while ( (i<length) && ((value[i]==' ')||(value[i]=='\t')||(value[i]==',')) ) { ++i; }
+     unsigned int start = i;
+     while ( (i<length) && (value[i]!=',') ) { ++i; }
+     unsigned int end = i;
+     while ( (end>start) && ((value[end-1]==' ')||(value[end-1]=='\t')) ) { --end; }
+     if ( (end-start==tokenLength) && (strncasecmp(value+start,token,tokenLength)==0) ) { return 1; }
+   }
+  return 0;
+}
+
+int ApiProtocol_WebSocketHandshake(
+                                    const struct AmmServer_APIRequest * rqst,
+                                    const char * path,
+                                    char * into,
+                                    unsigned int intoSize,
+                                    unsigned int * length
+                                  )
+{
+  *length = 0;
+  if ( (rqst==0) || (path==0) || (rqst->path==0) ) { return 0; }
+
+  //Not a request for the socket's path , or one that does not ask for an upgrade at all : the handler's.
+  unsigned int pathLength = strlen(path);
+  if ( (rqst->pathLength!=pathLength) || (memcmp(rqst->path,path,pathLength)!=0) ) { return 0; }
+
+  unsigned int upgradeLength=0,connectionLength=0;
+  const char * upgrade    = AmmServer_APIRequestHeader(rqst,"Upgrade",&upgradeLength);
+  const char * connection = AmmServer_APIRequestHeader(rqst,"Connection",&connectionLength);
+  if (!ApiHeaderHasToken(upgrade,upgradeLength,"websocket")) { return 0; }
+
+  //It asks for a WebSocket , so from here on anything wrong with it is the client's mistake : 400.
+  if ( (rqst->method!=GET) || (rqst->bodyLength!=0) )            { return -1; }
+  if (!ApiHeaderHasToken(connection,connectionLength,"upgrade")) { return -1; }
+
+  unsigned int versionLength=0,keyLength=0;
+  const char * version = AmmServer_APIRequestHeader(rqst,"Sec-WebSocket-Version",&versionLength);
+  const char * key     = AmmServer_APIRequestHeader(rqst,"Sec-WebSocket-Key",&keyLength);
+  if ( (version==0) || (versionLength!=2) || (memcmp(version,"13",2)!=0) ) { return -1; }
+  if ( (key==0) || (keyLength==0) || (keyLength>64) )                      { return -1; }
+
+  static const char guid[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+  unsigned char keyAndGuid[64+36];
+  memcpy(keyAndGuid,key,keyLength);
+  memcpy(keyAndGuid+keyLength,guid,36);
+  unsigned char digest[20];
+  if (!ApiSHA1Short(keyAndGuid,keyLength+36,digest)) { return -1; }
+  char accept[29];
+  ApiBase64Digest(digest,accept);
+
+  int n = snprintf(into,intoSize,
+                   "HTTP/1.1 101 Switching Protocols\r\n"
+                   "Upgrade: websocket\r\n"
+                   "Connection: Upgrade\r\n"
+                   "Sec-WebSocket-Accept: %s\r\n"
+                   "\r\n",accept);
+  if ( (n<=0) || ((unsigned int) n>=intoSize) ) { return -1; }
+
+  *length = (unsigned int) n;
+  return 1;
+}

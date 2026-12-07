@@ -155,6 +155,20 @@ int ApiProtocol_PartialReserve(struct ApiPartialRequest * partial,unsigned int n
 void ApiProtocol_PartialFree(struct ApiPartialRequest * partial);
 
 /**
+* @brief Whether a prepared request is a WebSocket opening handshake for path ( see AmmServer_SetAPIWebSocketHandler ).
+*        Nothing here touches the socket : on 1 the transport sends the 101 written to into and hands the
+*        connection over.
+* @retval 0=not an upgrade for path ( serve it as usual ) , 1=a valid one , into holds the 101 response and
+*         length its size , -1=an upgrade that is malformed ( answer 400 and close ) */
+int ApiProtocol_WebSocketHandshake(
+                                    const struct AmmServer_APIRequest * rqst,
+                                    const char * path,
+                                    char * into,
+                                    unsigned int intoSize,
+                                    unsigned int * length
+                                  );
+
+/**
 * @brief The status-line-only response the transport sends for a failure of its own , into its own buffer.
 * @retval its length in bytes */
 unsigned int ApiProtocol_StatusOnlyResponse(unsigned int statusCode,char * into,unsigned int intoSize);

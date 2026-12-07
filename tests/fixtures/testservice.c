@@ -2,7 +2,9 @@
  *
  *   testservice <ammarserver arguments>          dynamic pages : /cookie.html , /session.html , /echo.html , /typed ,
  *                                                /virtual/folder/echo ( a folder that does not exist on disk )
- *   testservice -api <rings> -p PORT -bind IP    API mode ( rings=0 : epoll layer , >0 : io_uring )
+ *   testservice -api <rings> -p PORT -bind IP    API mode ( rings=0 : epoll layer , >0 : io_uring ) ; on the epoll
+ *                                                layer GET /ws upgrades to a WebSocket that answers one text message
+ *                                                ( the path and what was pipelined behind the handshake ) and closes
  *
  * It exists so that cookies , sessions and API mode , which the vanilla ammarserver binary has no handler
  * for , are exercised by the same tests ( and therefore by the valgrind / sanitizer runs ). */
@@ -10,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/socket.h>
 #include "../../src/AmmServerlib/AmmServerlib.h"
 
 static struct AmmServer_Instance * server=0;
@@ -94,6 +97,30 @@ static void api_callback(struct AmmServer_APIRequest * rqst,struct AmmServer_API
   AmmServer_APIResponseWriteText(res,"{\"error\":\"not found\"}");
 }
 
+//A socket AmmarServer upgraded and handed over : one unmasked text frame "ws path=<path> leftover=<bytes>" , then
+//close it , which is the handler's job from now on. Blocking is not allowed here , but this is a few dozen bytes
+//into a fresh socket buffer.
+static void websocket_callback(struct AmmServer_Instance * instance,const struct AmmServer_APIRequest * rqst,int fd,
+                               const char * leftover,unsigned int leftoverLength,void * userData)
+{
+  char text[120];
+  int n=snprintf(text,sizeof(text),"ws path=%s user=%s leftover=",rqst->path,(const char *) userData);
+  if (n<0) { n=0; }
+  unsigned int length=(unsigned int) n;
+  unsigned int take=leftoverLength;
+  if (take>sizeof(text)-length) { take=sizeof(text)-length; }
+  memcpy(text+length,leftover,take);
+  length+=take;
+
+  unsigned char frame[2+sizeof(text)];
+  frame[0]=0x81;
+  frame[1]=(unsigned char) length;
+  memcpy(frame+2,text,length);
+  ssize_t sent=send(fd,frame,2+length,MSG_NOSIGNAL);
+  (void) sent; (void) instance;
+  close(fd);
+}
+
 int main(int argc,char *argv[])
 {
   AmmServer_RegisterTerminationSignal(0);
@@ -112,6 +139,9 @@ int main(int argc,char *argv[])
      if (rings==0) { server=AmmServer_StartAPI("testservice",ip,port,0,&api_callback,65536); } else
                    { server=AmmServer_StartAPIOnRings("testservice",ip,port,0,&api_callback,65536,rings); }
      if (!server) { return 1; }
+     //Refused on io_uring rings , where there is no fd to hand over : there /ws is the API handler's ( a 404 )
+     int handedOver=AmmServer_SetAPIWebSocketHandler(server,"/ws",&websocket_callback,(void*) "tester");
+     if (handedOver==(rings!=0)) { return 1; }
    } else
    {
      server=AmmServer_StartWithArgs("testservice",argc,argv,"127.0.0.1",8080,0,"public_html/","public_html/templates/");
