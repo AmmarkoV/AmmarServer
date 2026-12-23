@@ -2,6 +2,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include "thumbnailer.h"
 #include "../../AmmServerlib/AmmServerlib.h"
 
@@ -19,6 +22,22 @@ int createThumbnailDir(const char * outputDir)
   return 1;
 }
 
+
+
+//FIX : this used to be a system() call with the names inside double quotes , where the shell still runs whatever a
+//video file called $(command) or `command` says. Without a shell a name is only a name
+static int runFFMPEG(const char * videoPath,const char * thumbnailFile)
+{
+  pid_t child = fork();
+  if (child<0) { return 0; }
+  if (child==0)
+   {
+    execlp("ffmpeg","ffmpeg","-nostdin","-y","-i",videoPath,"-ss","00:00:14.435","-vframes","1","-vf","scale=320:240",thumbnailFile,(char*) 0);
+    _exit(127);
+   }
+  int status=0;
+  return ( (waitpid(child,&status,0)==child) && WIFEXITED(status) && (WEXITSTATUS(status)==0) );
+}
 
 
 char * generateThumbnailOfVideo(int live,const char * videoDirectory,const char * videofile,const char * thumbDirectory)
@@ -48,13 +67,11 @@ char * generateThumbnailOfVideo(int live,const char * videoDirectory,const char 
        return 0;
       #endif // GENERATE_NEW_THUMBNAILS
      }
-     char what2Execute[1024];
-     snprintf(what2Execute,1024,"ffmpeg -y -i \"%s/%s\" -ss 00:00:14.435 -vframes 1 -vf scale=320:240 \"%s\" ",videoDirectory,videofile,thumbnailFile);
+     char videoPath[1024];
+     snprintf(videoPath,1024,"%s/%s",videoDirectory,videofile);
 
      fprintf(stderr,"Spawning %s .. ",thumbnailFile);
-     int i=system(what2Execute);
-
-     if (i==0)
+     if (runFFMPEG(videoPath,thumbnailFile))
      {
        fprintf(stderr,"success \n");
        return thumbnailFile;

@@ -23,6 +23,7 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include "../../AmmServerlib/AmmServerlib.h"
 
 #include "state.h"
@@ -35,10 +36,17 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 #define DEFAULT_BINDING_PORT 8090
 #define MAX_BINDING_PORT 65534
 
-#define WEBSERVERROOT "data/"
+#define DATAROOT "data/"
+//FIX : data/ used to be the web root , so anyone could download db/users.db with every password hash , and the files of every private project.
+//The web root is now an empty directory , and the only files that leave data/ are the ones handed out below.
+#define WEBSERVERROOT "www/"
 char webserver_root[MAX_FILE_PATH]=WEBSERVERROOT;
 char templates_root[MAX_FILE_PATH]=WEBSERVERROOT "/templates/";
 
+struct AmmServer_RH_Context indexView={0};
+struct AmmServer_RH_Context styleView={0};
+struct AmmServer_RH_Context scriptView={0};
+struct AmmServer_RH_Context pdfView={0};
 struct AmmServer_RH_Context doSignupView={0};
 struct AmmServer_RH_Context doLoginView={0};
 struct AmmServer_RH_Context dashboardView={0};
@@ -68,16 +76,34 @@ void resolveDataRoot()
 
   if (strlen(exePath)+strlen(WEBSERVERROOT "/templates/") >= MAX_DATA_ROOT) { return; }
 
-  snprintf(dataRoot,MAX_DATA_ROOT,"%s" WEBSERVERROOT,exePath);
+  snprintf(dataRoot,MAX_DATA_ROOT,"%s" DATAROOT,exePath);
   snprintf(webserver_root,MAX_FILE_PATH,"%s" WEBSERVERROOT,exePath);
   snprintf(templates_root,MAX_FILE_PATH,"%s" WEBSERVERROOT "/templates/",exePath);
 }
+
+
+//Streams a file of data/ , the content type follows its extension
+static void serveDataFile(struct AmmServer_DynamicRequest * rqst,const char * name)
+{
+  char path[MAX_FILE_PATH*2]={0};
+  snprintf(path,sizeof(path),"%s%s",dataRoot,name);
+  if (!AmmServer_DynamicRequestReturnFile(rqst,path)) { rqst->headerResponse=404; rqst->contentSize=0; }
+}
+static void * index_callback(struct AmmServer_DynamicRequest * rqst) { serveDataFile(rqst,"index.html"); return 0; }
+static void * style_callback(struct AmmServer_DynamicRequest * rqst) { serveDataFile(rqst,"style.css"); return 0; }
+static void * script_callback(struct AmmServer_DynamicRequest * rqst) { serveDataFile(rqst,"editor.js"); return 0; }
 
 
 void init_dynamic_content()
 {
   if ( ! initializeLoginSystem() ) { AmmServer_Error("Could not initialize user accounts\n"); }
   if ( ! loadAllProjects() )       { AmmServer_Error("Could not load projects\n"); }
+
+  AmmServer_AddResourceHandler(default_server,&indexView,"/index.html",4096,0,&index_callback,DIFFERENT_PAGE_FOR_EACH_CLIENT);
+  AmmServer_AddResourceHandler(default_server,&styleView,"/style.css",4096,0,&style_callback,DIFFERENT_PAGE_FOR_EACH_CLIENT);
+  AmmServer_AddResourceHandler(default_server,&scriptView,"/editor.js",4096,0,&script_callback,DIFFERENT_PAGE_FOR_EACH_CLIENT);
+  AmmServer_AddResourceHandler(default_server,&pdfView,"/pdf.html",4096,0,&pdf_callback,DIFFERENT_PAGE_FOR_EACH_CLIENT);
+  AmmServer_DoNOTCacheResourceHandler(default_server,&pdfView);
 
   AmmServer_AddResourceHandler(default_server,&doSignupView,"/doSignup.html",4096,0,&signup_callback,DIFFERENT_PAGE_FOR_EACH_CLIENT|ENABLE_RECEIVING_FILES);
   AmmServer_AddResourceHandler(default_server,&doLoginView,"/doLogin.html",4096,0,&login_callback,DIFFERENT_PAGE_FOR_EACH_CLIENT|ENABLE_RECEIVING_FILES);
@@ -113,6 +139,7 @@ void init_dynamic_content()
   postCursorView.requestContext.useSessionLifecycle=1;
   pollCursorsView.requestContext.useSessionLifecycle=1;
   compileView.requestContext.useSessionLifecycle=1;
+  pdfView.requestContext.useSessionLifecycle=1;
 }
 
 void close_dynamic_content()
@@ -120,6 +147,10 @@ void close_dynamic_content()
   unloadAllProjects();
   stopLoginSystem();
 
+  AmmServer_RemoveResourceHandler(default_server,&indexView,1);
+  AmmServer_RemoveResourceHandler(default_server,&styleView,1);
+  AmmServer_RemoveResourceHandler(default_server,&scriptView,1);
+  AmmServer_RemoveResourceHandler(default_server,&pdfView,1);
   AmmServer_RemoveResourceHandler(default_server,&doSignupView,1);
   AmmServer_RemoveResourceHandler(default_server,&doLoginView,1);
   AmmServer_RemoveResourceHandler(default_server,&dashboardView,1);
@@ -147,6 +178,9 @@ int main(int argc, char *argv[])
     strncpy(bindIP,"0.0.0.0",MAX_IP_STRING_SIZE);
 
     unsigned int port=DEFAULT_BINDING_PORT;
+
+    mkdir(webserver_root,0755); //Already there is the normal case , not an error..
+    if (!AmmServer_AddTrustedStreamDirectory(dataRoot)) { AmmServer_Error("Cannot serve files from %s\n",dataRoot); exit(1); }
 
     default_server = AmmServer_StartWithArgs(
                                              "sharetex",

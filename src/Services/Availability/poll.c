@@ -251,10 +251,16 @@ void * submitVote_callback(struct AmmServer_DynamicRequest * rqst)
     }
   }
 
+  //FIX : both come from the client and were written in the page as they are
+  char escapedPollID[32*6]={0};
+  AmmServer_HTMLEscape(pollID,escapedPollID,sizeof(escapedPollID));
+  char escapedName[64*6]={0};
+  AmmServer_HTMLEscape(name,escapedName,sizeof(escapedName));
+
   snprintf(rqst->content,rqst->MAXcontentSize,
            "<html><head><meta http-equiv=\"refresh\" content=\"0; url=vote.html?poll=%s&name=%s\"></head>"
            "<body>Thanks , redirecting..</body></html>",
-           pollID,name);
+           escapedPollID,escapedName);
   rqst->contentSize=strlen(rqst->content);
   return 0;
 }

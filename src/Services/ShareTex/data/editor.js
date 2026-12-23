@@ -182,7 +182,7 @@
   }
 
   function buildPdfURL(pdfFilename) {
-    return 'projects/' + projectID + '/files/' + pdfFilename;
+    return 'pdf.html?project=' + projectID + '&v=' + pdfFilename.replace(/\D/g, '');
   }
 
   compileBtn.addEventListener('click', doCompile);

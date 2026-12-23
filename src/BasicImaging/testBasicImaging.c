@@ -234,6 +234,82 @@ static void testSaveJPEGToMemory()
 }
 
 
+static int writeBytes(const char * path,const void * data,size_t size)
+{
+  FILE * f = fopen(path,"wb");
+  if (f==0) { return 0; }
+  size_t written = fwrite(data,1,size,f);
+  return (fclose(f)==0) && (written==size);
+}
+
+//Uploads reach these readers , so a damaged or hostile file has to fail ( or decode ) without taking the process down
+static void testHostileFiles()
+{
+  struct Image * src = makeGradient(32,20,3);
+  if (src==0) { return; }
+  const char * jpg = "/tmp/basicimaging_hostile.jpg";
+  const char * png = "/tmp/basicimaging_hostile.png";
+  static unsigned char bytes[65536];
+
+  if (BasicImaging_HasJPEG())
+  {
+    //A picture that already fits is copied : the copy used to read 3 times past the end of a color JPEG
+    BasicImaging_SaveJPEG(src,jpg,85);
+    struct Image * img   = BasicImaging_Load(jpg);
+    struct Image * thumb = BasicImaging_Thumbnail(img,200);
+    CHECK( (img!=0) && (img->bitsperpixel==8) , "a loaded JPEG says 8 bits per channel" );
+    CHECK( (img!=0) && (thumb!=0) && (memcmp(img->pixels,thumb->pixels,32*20*3)==0) , "the thumbnail of a small JPEG is a copy" );
+    BasicImaging_Free(&img); BasicImaging_Free(&thumb);
+
+    //libjpeg used to exit() the process on both of these
+    const unsigned char broken[] = { 0xFF,0xD8,0xFF,0xC0,0x00,0x03,0x08,0xFF,0xD9 };
+    writeBytes(jpg,broken,sizeof(broken));
+    CHECK( BasicImaging_Load(jpg)==0 , "a corrupt JPEG fails cleanly" );
+    CHECK( BasicImaging_SaveJPEG(src,"/dev/full",85)==0 , "SaveJPEG on a full disk fails cleanly" );
+
+    //65500x65500 RGB : the size used to wrap around to a small buffer
+    unsigned long size=0;
+    unsigned int i;
+    BasicImaging_SaveJPEGToMemory(src,bytes,sizeof(bytes),&size,85);
+    for (i=0; i+8<size; i++)
+    {
+      if ( (bytes[i]==0xFF) && (bytes[i+1]==0xC0) ) { bytes[i+5]=bytes[i+7]=0xFF; bytes[i+6]=bytes[i+8]=0xDC; break; }
+    }
+    CHECK( (i+8<size) && writeBytes(jpg,bytes,size) , "patched the size of a JPEG" );
+    CHECK( BasicImaging_Load(jpg)==0 , "a 65500x65500 JPEG is refused" );
+  }
+
+  if (BasicImaging_HasPNG())
+  {
+    //2x2 , 1 bit gray ( 10 / 01 ) and 2x2 with a palette of red and green , made with python zlib
+    const unsigned char oneBit[] = {
+      0x89,'P','N','G',13,10,26,10, 0,0,0,13,'I','H','D','R',0,0,0,2,0,0,0,2,1,0,0,0,0,0x5A,0xCD,0x30,0x89,
+      0x00,0x00,0x00,0x0C,0x49,0x44,0x41,0x54,0x78,0x9C,0x63,0x68,0x60,0x70,0x00,0x00,0x01,0xC4,0x00,0xC1,0x98,0x66,0x35,0x16, 0,0,0,0,'I','E','N','D',0xAE,0x42,0x60,0x82 };
+    const unsigned char palette[] = {
+      0x89,'P','N','G',13,10,26,10, 0,0,0,13,'I','H','D','R',0,0,0,2,0,0,0,2,1,3,0,0,0,0x48,0x78,0x9F,0x67,
+      0x00,0x00,0x00,0x06,0x50,0x4C,0x54,0x45,0xFF,0x00,0x00,0x00,0xFF,0x00,0xD2,0x87,0xEF,0x71,
+      0x00,0x00,0x00,0x0C,0x49,0x44,0x41,0x54,0x78,0x9C,0x63,0x68,0x60,0x70,0x00,0x00,0x01,0xC4,0x00,0xC1,0x98,0x66,0x35,0x16, 0,0,0,0,'I','E','N','D',0xAE,0x42,0x60,0x82 };
+    const unsigned char oneBitPixels[]  = { 255,0, 0,255 };
+    const unsigned char palettePixels[] = { 0,255,0, 255,0,0, 255,0,0, 0,255,0 };
+
+    writeBytes(png,oneBit,sizeof(oneBit));
+    struct Image * img = BasicImaging_Load(png);
+    CHECK( (img!=0) && (img->channels==1) && (img->bitsperpixel==8) && (memcmp(img->pixels,oneBitPixels,4)==0) , "a 1 bit PNG becomes 8 bit" );
+    BasicImaging_Free(&img);
+
+    writeBytes(png,palette,sizeof(palette));
+    img = BasicImaging_Load(png);
+    CHECK( (img!=0) && (img->channels==3) && (img->bitsperpixel==8) && (memcmp(img->pixels,palettePixels,12)==0) , "a palette PNG becomes RGB" );
+    BasicImaging_Free(&img);
+
+    writeBytes(png,palette,sizeof(palette)-20);
+    CHECK( BasicImaging_Load(png)==0 , "a truncated PNG fails cleanly" );
+  }
+
+  BasicImaging_Free(&src);
+}
+
+
 static void testCoverResize()
 {
   struct Image * wide = makeGradient(200,100,3);
@@ -567,6 +643,7 @@ int main()
   testThumbnailFileFallback();
   testSaveJPEGToMemory();
   testCoverResize();
+  testHostileFiles();
   testEXIFOrientation();
   testSIMDPathsAgreeWithScalar();
   testResizeTimingSanity();

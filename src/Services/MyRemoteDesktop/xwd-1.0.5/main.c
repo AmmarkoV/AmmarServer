@@ -297,8 +297,11 @@ Window_Dump(Window window, FILE *out , unsigned char * data , unsigned int * dat
      */
     if (debug) outl("xwd: Dumping pixmap.  bufsize=%d\n",buffer_size);
 
-    *dataWidth =image->width;
-    *dataHeight=image->height;
+    //FIX : dataWidth/dataHeight come in as the size of the data buffer , a screen larger than it was written past its end.
+    //Now only the part of the screen that fits is copied
+    if (!image) { fprintf(stderr,"unable to get image of the screen\n"); *dataWidth=0; *dataHeight=0; return; }
+    if (*dataWidth  > (unsigned int) image->width)  { *dataWidth =image->width;  }
+    if (*dataHeight > (unsigned int) image->height) { *dataHeight=image->height; }
    // memcpy(data,image->data ,image->width * image->height * 3 );
 
   if ( image->bits_per_pixel/8!=sizeof(int) )
@@ -310,9 +313,9 @@ Window_Dump(Window window, FILE *out , unsigned char * data , unsigned int * dat
   unsigned int * line_ptr;
 
   unsigned long pixel;
-  for ( y=0; y<image->height-1; y++)
+  for ( y=0; y<(int) *dataHeight; y++) //FIX : the last line was skipped and showed whatever the buffer held
      {
-      for (x=0; x<image->width; x++)
+      for (x=0; x<(int) *dataWidth; x++)
        {
            pixel = XGetPixel (image,x,y);
 

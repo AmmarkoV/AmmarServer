@@ -77,15 +77,21 @@ int cropImage(
                unsigned int inputImageWidth,  unsigned int inputImageHeight
              )
 {
-  char * inputPtr = inputImage + startX *3 + startY * inputImageWidth;
+  //FIX : a crop area reaching outside of the screen read past the end of the screenshot , and the start row was computed
+  //without the 3 bytes per pixel , so any crop with startY!=0 showed the wrong part of the screen
+  if ( (startX>inputImageWidth) || (outputImageWidth>inputImageWidth-startX) ||
+       (startY>inputImageHeight) || (outputImageHeight>inputImageHeight-startY) ) { return 0; }
+
+  char * inputPtr = inputImage + ( startX + startY * inputImageWidth ) * 3;
   char * outputPtr = outputImage;
-  int x,y;
+  unsigned int y;
   for (y=startY; y<startY+outputImageHeight; y++)
   {
    memcpy(outputPtr,inputPtr,outputImageWidth*3);
    outputPtr += outputImageWidth*3;
    inputPtr += inputImageWidth*3;
   }
+  return 1;
 }
 
 
@@ -123,12 +129,13 @@ void * prepare_screen_content_callback(struct AmmServer_DynamicRequest  * rqst)
     unsigned char * cropPixels=(unsigned char *) malloc(sizeof(char)*cropWidth*cropHeight*3);
     if (cropPixels!=0)
     {
-     cropImage(
-                cropPixels,cropWidth,cropHeight,pixels,cropX,cropY,width,height
-              );
      fprintf(stderr,"Encoding cropped ..\n");
      rqst->contentSize=rqst->MAXcontentSize;
-     AmmCaptcha_getJPEGFileFromPixels( (char *) cropPixels,cropWidth,cropHeight,3,rqst->content,&rqst->contentSize);
+     if (
+          (!cropImage(cropPixels,cropWidth,cropHeight,pixels,cropX,cropY,width,height)) ||
+          (!AmmCaptcha_getJPEGFileFromPixels( (char *) cropPixels,cropWidth,cropHeight,3,rqst->content,&rqst->contentSize))
+        )
+      { AmmServer_Error("Could not crop/encode the screen\n"); rqst->contentSize=0; }
      fprintf(stderr,"Serving cropped ..\n");
     free(cropPixels);
     }
@@ -137,7 +144,10 @@ void * prepare_screen_content_callback(struct AmmServer_DynamicRequest  * rqst)
     {
      fprintf(stderr,"Encoding it ..\n");
      rqst->contentSize=rqst->MAXcontentSize;
-     AmmCaptcha_getJPEGFileFromPixels( (char *) pixels,width,height,3,rqst->content,&rqst->contentSize);
+     //FIX : on failure ( e.g. a picture larger than the page buffer ) contentSize stayed at MAXcontentSize and the whole
+     //buffer , whatever it held , was sent to the client
+     if (!AmmCaptcha_getJPEGFileFromPixels( (char *) pixels,width,height,3,rqst->content,&rqst->contentSize))
+      { AmmServer_Error("Could not encode the screen\n"); rqst->contentSize=0; }
      fprintf(stderr,"Serving it ..\n");
     }
 

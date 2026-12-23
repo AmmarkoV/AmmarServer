@@ -482,21 +482,25 @@ void loop()
                    {
                      ammBus_stopAllValves(&ambs); 
                      ammBus_disableAutopilot(&ambs);
+                     setRelayState(ambs.valvesState); //FIX : the page said OFF but an open valve stayed open
                    } else
             if (header.indexOf("GET /auto/low") >= 0) 
                    {
                       ammBus_resetAllValves(&ambs);
                       ambs.valvesTimes = ambs.valvesTimesLow;
+                      setRelayState(ambs.valvesState);
                    }    else
             if (header.indexOf("GET /auto/normal") >= 0) 
                    {
                       ammBus_resetAllValves(&ambs);
                       ambs.valvesTimes = ambs.valvesTimesNormal;
+                      setRelayState(ambs.valvesState);
                    }      else
             if (header.indexOf("GET /auto/high") >= 0) 
                    {
                       ammBus_resetAllValves(&ambs);
                       ambs.valvesTimes = ambs.valvesTimesHigh;
+                      setRelayState(ambs.valvesState);
                    }         
 
             char receivedANewCommand=0;

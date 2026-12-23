@@ -404,12 +404,8 @@ void * serve_thumbnail(struct AmmServer_DynamicRequest  * rqst)
 
                 if (strcmp(videoRequested,"upload")==0)
                 {
-                  if (uploadIcon==0) { return 0; }
-                  if (uploadIcon->content==0) { return 0; }
-                  if (uploadIcon->contentSize==0) { return 0; }
-
-                   memcpy(rqst->content,uploadIcon->content,uploadIcon->contentSize);
-                  return 0;
+                  //FIX : was a memcpy without a check against MAXcontentSize , that also never set contentSize
+                  return AmmServer_DynamicRequestReturnMemoryHandler(rqst,uploadIcon);
                 } else
                 if (strcmp(videoRequested,"linux")==0)
                 {
@@ -495,7 +491,8 @@ void * serve_interact(struct AmmServer_DynamicRequest  * rqst)
 
   }
 
-  if (myTube->video[videoID].stateChanges)
+  //FIX : videoID comes from the client , without the range check /proc?upvote=4000000000 read far outside of the video array
+  if ( (videoID < myTube->numberOfLoadedVideos) && (myTube->video[videoID].stateChanges) )
    { saveVideoStats(myTube,database_root,videoID); }
 
   snprintf(rqst->content,rqst->MAXcontentSize,"<html><body>Ok</body></html>");
@@ -573,6 +570,9 @@ void init_dynamic_content()
      }
   }
   fprintf(stderr,"Done loading.. \n ");
+
+  //FIX : the videos and thumbnails are outside the web root , so without this the server refused to send any of them
+  if ( (myTube!=0) && (!AmmServer_AddTrustedStreamDirectory(video_root)) ) { AmmServer_Warning("Cannot stream from %s\n",video_root); }
 
   if (myTube==0)
   {

@@ -23,6 +23,7 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <pthread.h>
 #include "../../AmmServerlib/AmmServerlib.h"
 #include "database.h"
 #include "index.h"
@@ -80,8 +81,12 @@ void * editorUpload_callback(struct AmmServer_DynamicRequest  * rqst)
     {
 //     AmmServer_WriteFileFromMemory("editor.raw",rqst->POST_request,rqst->POST_request_length);
      //-----------------------------
-     if ( addPost(&myblog,title,tags,bodyText) )    { AmmServer_Success("Added a new post"); } else
-                                                    { AmmServer_Error("Could not create a new post"); }
+     static pthread_mutex_t newPostLock = PTHREAD_MUTEX_INITIALIZER; //Two new posts at once took the same place
+     pthread_mutex_lock(&newPostLock);
+     int added=addPost(&myblog,title,tags,bodyText);
+     pthread_mutex_unlock(&newPostLock);
+     if ( added )    { AmmServer_Success("Added a new post"); } else
+                     { AmmServer_Error("Could not create a new post"); }
      prepare_index(rqst);
      //-----------------------------
     } else

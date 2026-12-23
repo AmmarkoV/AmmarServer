@@ -113,9 +113,15 @@ void * closePoll_callback(struct AmmServer_DynamicRequest * rqst)
     savePollMeta(p);
   }
 
+  //FIX : both come from the client and were written in the page as they are
+  char escapedPollID[32*6]={0};
+  AmmServer_HTMLEscape(pollID,escapedPollID,sizeof(escapedPollID));
+  char escapedOwner[40*6]={0};
+  AmmServer_HTMLEscape(owner,escapedOwner,sizeof(escapedOwner));
+
   snprintf(rqst->content,rqst->MAXcontentSize,
            "<html><head><meta http-equiv=\"refresh\" content=\"0; url=manage.html?poll=%s&owner=%s\"></head><body></body></html>",
-           pollID,owner);
+           escapedPollID,escapedOwner);
   rqst->contentSize=strlen(rqst->content);
   return 0;
 }
@@ -141,9 +147,15 @@ void * finalizePoll_callback(struct AmmServer_DynamicRequest * rqst)
     }
   }
 
+  //FIX : both come from the client and were written in the page as they are
+  char escapedPollID[32*6]={0};
+  AmmServer_HTMLEscape(pollID,escapedPollID,sizeof(escapedPollID));
+  char escapedOwner[40*6]={0};
+  AmmServer_HTMLEscape(owner,escapedOwner,sizeof(escapedOwner));
+
   snprintf(rqst->content,rqst->MAXcontentSize,
            "<html><head><meta http-equiv=\"refresh\" content=\"0; url=manage.html?poll=%s&owner=%s\"></head><body></body></html>",
-           pollID,owner);
+           escapedPollID,escapedOwner);
   rqst->contentSize=strlen(rqst->content);
   return 0;
 }

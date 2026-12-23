@@ -77,8 +77,12 @@ int ReadPNGMem(const char *mem, unsigned int memSize, struct Image *pic, char re
         return 0;
     }
 
+    png_byte * volatile image_data = NULL; //volatile : read again after a longjmp
+    png_bytep * volatile row_pointers = NULL;
     if (setjmp(png_jmpbuf(png_ptr))) {
         fprintf(stderr, "error from libpng\n");
+        free(row_pointers); //FIX : a truncated file used to leak both
+        free(image_data);
         png_destroy_read_struct(&png_ptr, &info_ptr, &end_info);
         return 0;
     }
@@ -101,21 +105,26 @@ int ReadPNGMem(const char *mem, unsigned int memSize, struct Image *pic, char re
 
     pic->width        = temp_width;
     pic->height       = temp_height;
-    pic->channels     = png_get_channels(png_ptr, info_ptr);
-    pic->bitsperpixel = bit_depth;
-
+    //Every reader here gives whole bytes per channel : palette pictures become RGB and 1,2,4 bit ones become 8 bit.
+    //FIX : they used to be handed on packed , while everything after this reads one byte per channel
+    if (png_get_color_type(png_ptr, info_ptr) == PNG_COLOR_TYPE_PALETTE) { png_set_palette_to_rgb(png_ptr); png_set_strip_alpha(png_ptr); } else
+    if (png_get_bit_depth(png_ptr, info_ptr) < 8)                         { png_set_expand_gray_1_2_4_to_8(png_ptr); }
     png_read_update_info(png_ptr, info_ptr);
 
-    int rowbytes = png_get_rowbytes(png_ptr, info_ptr);
+    pic->channels     = png_get_channels(png_ptr, info_ptr);
+    pic->bitsperpixel = png_get_bit_depth(png_ptr, info_ptr);
 
-    png_byte * image_data = (png_byte *) malloc(rowbytes * temp_height + 15);
+    size_t rowbytes = png_get_rowbytes(png_ptr, info_ptr);
+    size_t imageBytes = rowbytes * temp_height; //FIX : was a 32bit product that could wrap around
+
+    if (imageBytes <= MAX_DECODED_IMAGE_BYTES) { image_data = (png_byte *) malloc(imageBytes + 15); }
     if (!image_data) {
         fprintf(stderr, "error: could not allocate memory for PNG image data\n");
         png_destroy_read_struct(&png_ptr, &info_ptr, &end_info);
         return 0;
     }
 
-    png_bytep * row_pointers = (png_bytep *) malloc(temp_height * sizeof(png_bytep));
+    row_pointers = (png_bytep *) malloc(temp_height * sizeof(png_bytep));
     if (!row_pointers) {
         fprintf(stderr, "error: could not allocate memory for PNG row pointers\n");
         free(image_data);
@@ -134,6 +143,7 @@ int ReadPNGMem(const char *mem, unsigned int memSize, struct Image *pic, char re
     }
 
     pic->pixels = image_data;
+    pic->image_size = imageBytes;
 
     png_destroy_read_struct(&png_ptr, &info_ptr, &end_info);
     free(row_pointers);
@@ -192,8 +202,12 @@ int ReadPNG(const char *filename,struct Image * pic,char read_only_header)
     }
 
     // the code in this if statement gets called if libpng encounters an error
+    png_byte * volatile image_data = NULL; //volatile : read again after a longjmp
+    png_bytep * volatile row_pointers = NULL;
     if (setjmp(png_jmpbuf(png_ptr))) {
         fprintf(stderr, "error from libpng\n");
+        free(row_pointers); //FIX : a truncated file used to leak both
+        free(image_data);
         png_destroy_read_struct(&png_ptr, &info_ptr, &end_info);
         fclose(fp);
         return 0;
@@ -210,9 +224,6 @@ int ReadPNG(const char *filename,struct Image * pic,char read_only_header)
 
     pic->width        = png_get_image_width(png_ptr, info_ptr);
     pic->height       = png_get_image_height(png_ptr, info_ptr);
-    pic->channels     = png_get_channels(png_ptr, info_ptr);
-    pic->bitsperpixel = png_get_bit_depth(png_ptr, info_ptr);
-
     // variables to pass to get info
     int bit_depth, color_type;
     png_uint_32 temp_width, temp_height;
@@ -221,18 +232,25 @@ int ReadPNG(const char *filename,struct Image * pic,char read_only_header)
     png_get_IHDR(png_ptr, info_ptr, &temp_width, &temp_height, &bit_depth, &color_type, NULL, NULL, NULL);
 
 
+    //Every reader here gives whole bytes per channel : palette pictures become RGB and 1,2,4 bit ones become 8 bit.
+    //FIX : they used to be handed on packed , while everything after this reads one byte per channel
+    if (png_get_color_type(png_ptr, info_ptr) == PNG_COLOR_TYPE_PALETTE) { png_set_palette_to_rgb(png_ptr); png_set_strip_alpha(png_ptr); } else
+    if (png_get_bit_depth(png_ptr, info_ptr) < 8)                         { png_set_expand_gray_1_2_4_to_8(png_ptr); }
+
     // Update the png info struct.
     png_read_update_info(png_ptr, info_ptr);
+    pic->channels     = png_get_channels(png_ptr, info_ptr);
+    pic->bitsperpixel = png_get_bit_depth(png_ptr, info_ptr);
 
     // Row size in bytes.
-    int rowbytes = png_get_rowbytes(png_ptr, info_ptr);
+    size_t rowbytes = png_get_rowbytes(png_ptr, info_ptr);
+    size_t imageBytes = rowbytes * temp_height; //FIX : was a 32bit product that could wrap around
 
     // glTexImage2d requires rows to be 4-byte aligned
     //rowbytes += 3 - ((rowbytes-1) % 4); <- THIS CAUSES PROBLEMS
 
     // Allocate the image_data as a big block, to be given to opengl
-    png_byte * image_data;
-    image_data = (png_byte *) malloc(rowbytes * temp_height * sizeof(png_byte)+15);
+    if (imageBytes <= MAX_DECODED_IMAGE_BYTES) { image_data = (png_byte *) malloc(imageBytes + 15); }
     if (image_data == NULL)
     {
         fprintf(stderr, "error: could not allocate memory for PNG image data\n");
@@ -242,7 +260,7 @@ int ReadPNG(const char *filename,struct Image * pic,char read_only_header)
     }
 
     // row_pointers is for pointing to image_data for reading the png with libpng
-    png_bytep * row_pointers = (png_bytep *) malloc(temp_height * sizeof(png_bytep));
+    row_pointers = (png_bytep *) malloc(temp_height * sizeof(png_bytep));
     if (row_pointers == NULL)
     {
         fprintf(stderr, "error: could not allocate memory for PNG row pointers\n");
@@ -271,6 +289,7 @@ int ReadPNG(const char *filename,struct Image * pic,char read_only_header)
     }
 
     pic->pixels = image_data;
+    pic->image_size = imageBytes;
 
     // clean up
     png_destroy_read_struct(&png_ptr, &info_ptr, &end_info);
@@ -318,7 +337,9 @@ if (setjmp(png_jmpbuf(png_ptr))) { abort_("[write_png_file] Error during writing
 
 
 int i = PNG_COLOR_TYPE_RGB;
-if (pic->channels==1) { i=PNG_COLOR_TYPE_GRAY; }
+if (pic->channels==1) { i=PNG_COLOR_TYPE_GRAY; } else
+if (pic->channels==2) { i=PNG_COLOR_TYPE_GRAY_ALPHA; } else
+if (pic->channels==4) { i=PNG_COLOR_TYPE_RGB_ALPHA; }
 
 
 png_set_IHDR(png_ptr, info_ptr, pic->width,pic->height,pic->bitsperpixel,i , PNG_INTERLACE_NONE,PNG_COMPRESSION_TYPE_BASE, PNG_FILTER_TYPE_BASE);

@@ -193,6 +193,7 @@ int startMplayer( char * movie,char * subtitles,unsigned int startAt,unsigned in
 int processCommand( struct playlist * newMovie , struct InputParserC * ipc , char * line , unsigned int words_count )
 {
   unsigned int thisItem = newMovie->numberOfItems;
+  if (thisItem>=sizeof(newMovie->item)/sizeof(newMovie->item[0])) { fprintf(stderr,"Playlist is full , ignoring the rest\n"); return 0; }
 
   if (InputParser_WordCompareNoCase(ipc,0,(char*)"TRAILER",10)==1)
     {
@@ -249,7 +250,8 @@ struct playlist * readPlaylist(char * filename)
  char line [512]={0};
 
   struct playlist * newMovie=0;
-  newMovie = (struct playlist *) malloc(sizeof(struct playlist) );
+  newMovie = (struct playlist *) calloc(1,sizeof(struct playlist) ); //FIX : numberOfItems etc were never set to 0
+  if (newMovie==0) { fprintf(stderr,"Cannot allocate memory for the playlist\n"); fclose(fp); return 0; }
 
 
   struct InputParserC * ipc=0;
@@ -282,6 +284,7 @@ struct playlist * readPlaylist(char * filename)
 int executePlaylistCurrentItem(struct playlist * thePlaylist)
 {
   unsigned int currentItem = thePlaylist->playlistActiveItem;
+  if (currentItem>=thePlaylist->numberOfItems) { AmmServer_Warning("The playlist is over\n"); return 0; }
   AmmServer_Success("executePlaylistCurrentItem ( %u , command type %u ) \n",currentItem,thePlaylist->item[currentItem].command);
       switch (thePlaylist->item[currentItem].command)
       {
@@ -307,6 +310,7 @@ int executePlaylistCurrentItem(struct playlist * thePlaylist)
 int executePlaylist(struct playlist * thePlaylist)
 {
   unsigned int transitionedToNext=0;
+  if (thePlaylist==0) { AmmServer_Error("There is no playlist to play\n"); return 0; } //FIX : the file may be missing
   if ( thePlaylist->playlistState == STATE_UNINITIALIZED )
   {
     //roll on next
@@ -504,7 +508,7 @@ int main(int argc, char *argv[])
     init_dynamic_content();
 
 
-    movieList = readPlaylist("/home/ammar/Documents/Programming/AmmarServer/src/Services/CinemaPilot/playlist.ini");
+    movieList = readPlaylist("/home/ammar/Documents/Programming/AmmarServer/src/Services/Deprecated/CinemaPilot/playlist.ini");
     //stats.html and formtest.html should be availiable from now on..!
 
     //startMplayer(char * path, char * movie,char * subtitles,unsigned int startAt,unsigned int duration)

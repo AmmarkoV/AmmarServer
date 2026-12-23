@@ -17,6 +17,8 @@ void jsonAppendEscaped(char * out,unsigned int outSize,const char * str)
     {
       case '"' : if (oi+2>=outSize) { goto done; } out[oi++]='\\'; out[oi++]='"';  break;
       case '\\': if (oi+2>=outSize) { goto done; } out[oi++]='\\'; out[oi++]='\\'; break;
+      //FIX : this also goes inside a <script> of the page , where a name with </script> ended it and started its own
+      case '<' : if (oi+6>=outSize) { goto done; } memcpy(out+oi,"\\u003c",6); oi+=6; break;
       case '\n': if (oi+2>=outSize) { goto done; } out[oi++]='\\'; out[oi++]='n';  break;
       case '\r': if (oi+2>=outSize) { goto done; } out[oi++]='\\'; out[oi++]='r';  break;
       case '\t': if (oi+2>=outSize) { goto done; } out[oi++]='\\'; out[oi++]='t';  break;

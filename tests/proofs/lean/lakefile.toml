@@ -1,0 +1,11 @@
+name = "AmmarServerProofs"
+defaultTargets = ["AmmarServer", "compare"]
+
+[[lean_lib]]
+name = "AmmarServer"
+globs = ["AmmarServer.+"]
+moreLeanArgs = ["-M", "3000"] # MB per file
+
+[[lean_exe]]
+name = "compare"
+root = "Compare"

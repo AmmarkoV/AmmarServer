@@ -130,6 +130,10 @@ int unloadSite();
 
 int addPostToThread( const char * boardName ,  struct thread * newThread ,  struct post * newPost , const char * fileBytes , unsigned int fileBytesSize );
 
+int addThreadToHashMap( const char * boardName , const char * threadName , unsigned long encodedThread );
+
+int findThreadInHashMap( const char * boardName , const char * threadName , unsigned long * encodedThread );
+
 void fillTimestampNow( struct timestamp * t );
 
 void deriveCachedImageName( const char * originalFilename , unsigned int postIndex , char * outCachedName , unsigned int outCachedNameSize );

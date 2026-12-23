@@ -110,8 +110,7 @@ void * prepare_index_page_callback(struct AmmServer_DynamicRequest * rqst)
       strcat(rqst->content,"<a href=\"https://github.com/AmmarkoV/V4L2ToHTTP\">-- Get V4L2ToHTTP --</a></h5></center></body></html>\n");
     }
 
-  rqst->MAXcontentSize=strlen((char *)rqst->content);
-  rqst->contentSize=rqst->MAXcontentSize;
+  rqst->contentSize=strlen((char *)rqst->content); //FIX : also set MAXcontentSize , which is the size of the buffer and not of the page
   return 0;
 }
 
@@ -128,14 +127,15 @@ void * prepare_camera_data_callback(struct AmmServer_DynamicRequest * rqst)
   // int AmmCaptcha_getJPEGFileFromPixels(char * pixels , unsigned int width , unsigned int height , unsigned int channels , char *mem,unsigned long * mem_size);
 
   rqst->contentSize = rqst->MAXcontentSize;//<- This should be the max size
-  AmmCaptcha_getJPEGFileFromPixels(
+  if (!AmmCaptcha_getJPEGFileFromPixels(
                                     (char *) getV4L2ColorPixels(0),
                                              getV4L2ColorWidth(0),
                                              getV4L2ColorHeight(0),
                                              getV4L2ColorChannels(0),
                                     rqst->content,
                                     &rqst->contentSize
-                                   );
+                                   ))
+   { rqst->contentSize=0; } //FIX : on failure contentSize stayed at MAXcontentSize and the whole buffer was sent as it was
 
 
   fprintf(stderr,"Calling Camera callback success new picture ( %u bytes long ) ready !\n",(unsigned int) rqst->contentSize);
@@ -176,8 +176,6 @@ void init_dynamic_pages()
   AmmServer_AddResourceHandler(v4l2_server,&jpeg_picture,(char *) "/cam.jpg",jpg_width * jpg_height * 4, 250 /*Poll camera no sooner than once every x ms*/,(void *) &prepare_camera_data_callback,DIFFERENT_PAGE_FOR_EACH_CLIENT);
   jpeg_picture.requestContext.contentSize=jpg_width * jpg_height * 3;
   jpeg_picture.requestContext.MAXcontentSize=jpg_width * jpg_height * 3;
-
-  prepare_camera_data_callback(0); //Do a callback to populate content..!
 
   AmmServer_DoNOTCacheResourceHandler(v4l2_server,&jpeg_picture);  // Cam.jpg will be constantly changing , do not send 304 NOT MODIFIED
 }

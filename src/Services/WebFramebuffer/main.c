@@ -23,11 +23,14 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <pthread.h>
 #include "../../AmmServerlib/AmmServerlib.h"
 
 #include "framebuffer.h"
 
 struct imageStorage storage[12]={0};
+//FIX : a new upload frees the previous image , which another thread could still be copying to its client
+static pthread_mutex_t storageLock = PTHREAD_MUTEX_INITIALIZER;
 
 
 
@@ -192,7 +195,10 @@ Content-Disposition: form-data; name="uploadedfile"; filename="67cdbd08fe5021534
 
 
    AmmServer_Warning("Trying to push file size %u \n",filePointerLength);
-   if ( storeImage(storage,0,f,filePointerLength) )
+   pthread_mutex_lock(&storageLock);
+   int stored = storeImage(storage,0,f,filePointerLength);
+   pthread_mutex_unlock(&storageLock);
+   if ( stored )
    {
     AmmServer_Success("Pushed new frame..");
     snprintf(rqst->content,rqst->MAXcontentSize,"<!DOCTYPE html>\n<html><body>Success : %u size</body></html>",filePointerLength);
@@ -210,6 +216,7 @@ Content-Disposition: form-data; name="uploadedfile"; filename="67cdbd08fe5021534
 
 void * prepare_frame_content_callback(struct AmmServer_DynamicRequest  * rqst)
 {
+  pthread_mutex_lock(&storageLock);
   ++hits;
 
   if ( (storage[0].data==0) || (storage[0].dataSize==0) )
@@ -217,7 +224,6 @@ void * prepare_frame_content_callback(struct AmmServer_DynamicRequest  * rqst)
     //No data to serve..
     AmmServer_Warning("Returning default..");
     AmmServer_DynamicRequestReturnFile(rqst,"src/Services/WebFramebuffer/framebuffer.jpg");
-    return 0;
   } else
   {
    if (rqst->MAXcontentSize<storage[0].dataSize)
@@ -231,7 +237,7 @@ void * prepare_frame_content_callback(struct AmmServer_DynamicRequest  * rqst)
     rqst->contentSize=storage[0].dataSize;
    }
   }
-
+  pthread_mutex_unlock(&storageLock);
 
   return 0;
 }

@@ -108,7 +108,7 @@ unsigned char * ReadPNM(unsigned char * buffer ,const char * filename,unsigned i
         //asked for every pixel , a heap overflow from a small crafted file
         size_t pixelCount = (size_t) w * (size_t) h;
         size_t pixelBytes = (size_t) (*bytesPerPixel) * (*channels);
-        if ( (w==0) || (h==0) || (pixelCount > (size_t) UINT_MAX / pixelBytes) )
+        if ( (w==0) || (h==0) || (pixelCount > (size_t) MAX_DECODED_IMAGE_BYTES / pixelBytes) )
            { fprintf(stderr,"Refusing PNM dimensions %ux%u\n",w,h); *bytesPerPixel=0; *channels=0; fclose(pf); return buffer; }
 
         *width=w; *height=h;

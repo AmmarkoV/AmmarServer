@@ -1054,6 +1054,7 @@ struct Image * copyImage( struct Image * inputImage)
   if (inputImage->pixels==0) { fprintf(stderr,"Could not copy null image buffer\n"); return 0; }
 
  struct Image * newImage = createImage(inputImage->width,inputImage->height,inputImage->channels,inputImage->bitsperpixel );
+ if (newImage==0) { return 0; }
  unsigned int logicalSize = inputImage->width * inputImage->height * inputImage->channels * (inputImage->bitsperpixel /8);
 
  if (logicalSize!=inputImage->image_size)

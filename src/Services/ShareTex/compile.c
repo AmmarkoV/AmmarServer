@@ -80,3 +80,28 @@ void * compile_callback(struct AmmServer_DynamicRequest * rqst)
   if (logContent!=0) { free(logContent); }
   return 0;
 }
+
+
+//pdf.html?project=p000001&v=3 , the compiled document , only for those who can open the project
+void * pdf_callback(struct AmmServer_DynamicRequest * rqst)
+{
+  char username[64]={0};
+  unsigned int authenticated = getAuthenticatedUser(rqst,username,sizeof(username));
+
+  char projectID[32]={0};
+  _GETcpy(rqst,"project",projectID,sizeof(projectID));
+  struct project * p = authenticated ? findProject(projectID) : 0;
+
+  if ( (p==0) || (! userCanAccessProject(p,username)) )
+  {
+    rqst->headerResponse=403;
+    snprintf(rqst->content,rqst->MAXcontentSize,"Access denied.");
+    rqst->contentSize=strlen(rqst->content);
+    return 0;
+  }
+
+  char pdfPath[MAX_FILE_PATH]={0};
+  snprintf(pdfPath,sizeof(pdfPath),"%sprojects/%s/files/main_v%u.pdf",dataRoot,p->id,_GETuint(rqst,"v"));
+  AmmServer_DynamicRequestReturnFile(rqst,pdfPath);
+  return 0;
+}

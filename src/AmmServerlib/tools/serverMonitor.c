@@ -47,6 +47,7 @@ void * serveMonitorPage(struct AmmServer_DynamicRequest  * rqst)
   for (i=0; i<ASRV_GetActiveHTTPServerThreads(instance); i++)
   {
    snprintf(buffer,4096," %u - <a href=\"monitor.html?stop=%u\">STOP</a> \n",i,i);
+   if (strlen(rqst->content)+strlen(buffer)+32>=rqst->MAXcontentSize) { break; } //FIX : a few hundred active threads wrote past the end of the page , 32 leaves room for its last line
    strcat(rqst->content,buffer);
   }
 

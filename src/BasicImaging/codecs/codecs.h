@@ -32,6 +32,12 @@ extern "C"
 
 #include "image.h"
 
+/* Decoded size limit : a file of a few KB can declare 65500x65500 pixels , so the readers refuse whatever needs
+ * more than this instead of letting an upload use up all the memory. Fits a 178 megapixel RGB photo. */
+#ifndef MAX_DECODED_IMAGE_BYTES
+ #define MAX_DECODED_IMAGE_BYTES (512UL*1024UL*1024UL)
+#endif
+
 //BasicImaging's CMakeLists.txt feature-detects libjpeg/libpng/libzstd+liblz4 ( find_package(JPEG)/
 //find_package(PNG) , find_path+find_library for zstd/lz4 , which have no official CMake modules ) and
 //passes USE_JPG_FILES/USE_PNG_FILES/USE_PZP_FILES in as a compiler definition accordingly , so unlike

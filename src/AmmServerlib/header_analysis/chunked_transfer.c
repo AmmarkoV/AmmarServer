@@ -52,7 +52,13 @@ static int ParseChunkSizeLine(
      ++pos;
    }
 
+  //FIX : a recv() that ended exactly between two chunks was answered with a 400 , most clients send one chunk per write
+  if ( (digits==0) && (pos>=bodyLength) ) { return 0; }
   if (digits==0) { return -1; }
+
+  //FIX (request smuggling) : anything may not follow the digits , "0x5" used to be read as a size of 0 with the rest
+  //ignored , which ends the body early and leaves the real one to be parsed as the next request.
+  if ( (pos<bodyLength) && (body[pos]!=';') && (body[pos]!=' ') && (body[pos]!='\t') && (body[pos]!='\r') && (body[pos]!='\n') ) { return -1; }
 
   //Chunk extensions ( anything between ';' and the end of the line ) are ignored
   while ( (pos<bodyLength) && (body[pos]!='\r') && (body[pos]!='\n') ) { ++pos; }

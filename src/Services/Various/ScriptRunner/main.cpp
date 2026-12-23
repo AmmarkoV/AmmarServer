@@ -489,7 +489,7 @@ void execute(char * command,char * param)
 void * store_new_configuration_callback(struct AmmServer_DynamicRequest  * rqst)
 {
   unsigned int successfullStore = 0;
-  rqst->content[pageLength]=0; //Clear content
+  rqst->content[0]=0; //Clear content ( FIX : this wrote at pageLength , the size of controlpanel.html , this page only has 4096 bytes )
 
   /*
   if  ( rqst->GET_request != 0 )

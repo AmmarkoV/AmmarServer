@@ -123,7 +123,8 @@ int cache_Initialize(struct AmmServer_Instance * instance,unsigned int max_seper
    MAX_CACHE_SIZE_FOR_EACH_FILE_IN_MB=max_allocation_per_entry_MB;
    MAX_SEPERATE_CACHE_ITEMS=max_seperate_items;
 
-   unsigned int cache_memory_size = sizeof(struct cache_item) * (MAX_SEPERATE_CACHE_ITEMS+1);
+   //FIX : in unsigned int this wrapped for a very large MaxSeperateCacheItems , and the cache was then written past its end
+   size_t cache_memory_size = sizeof(struct cache_item) * ((size_t) MAX_SEPERATE_CACHE_ITEMS+1);
   if (instance->cache==0)
    {
      instance->cache = (struct cache_item *) malloc(cache_memory_size);
@@ -336,9 +337,7 @@ int cache_LoadResourceFromDisk(struct AmmServer_Instance * instance,const char *
   //We will allocate the required memory..!
   char * buffer = (char*) malloc ( sizeof(char) * (lSize+1));
   if (buffer == 0 ) { fprintf(stderr,"Could not allocate enough memory to cache this file..!\n"); fclose(pFile); return 0;  }
-  //We have allocated the new memory chunk so we will update our loaded cache counter..!
   buffer[lSize]=0;
-  instance_CountNewMallocOP(instance,lSize+1);
 
   // copy the file into the buffer:
   size_t result = fread (buffer,1,lSize,pFile);
@@ -356,6 +355,10 @@ int cache_LoadResourceFromDisk(struct AmmServer_Instance * instance,const char *
   *contentSize = lSize;
   cache[*index].contentSize = contentSize;
   cache[*index].content = buffer;
+  //We have allocated the new memory chunk so we will update our loaded cache counter..!
+  //FIX : this was counted before the read , so every file that failed to load used up some of the cache for good. The size is
+  //the one cache_RemoveResource subtracts again.
+  instance_CountNewMallocOP(instance,lSize);
 
 
 

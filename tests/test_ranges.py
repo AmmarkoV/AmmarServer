@@ -1,5 +1,6 @@
 """Byte-range and HEAD behavior (download resume)."""
 
+import os
 import unittest
 
 from .harness import RANGE_BYTES, ServerTestCase, make_request
@@ -109,6 +110,24 @@ class TestRangesCached(RangeAssertions):
 
 class TestRangesDisk(RangeAssertions):
     server_config = {"Caching": "Off"}
+
+    def test_20_range_of_a_large_file_ends_where_it_should(self):
+        # The file is read in 1 MB blocks : a range that did not end on one was
+        # followed by the rest of the file , which a keep-alive client then took
+        # for the next response.
+        data = os.urandom(3 * 1024 * 1024 + 123)
+        with open(os.path.join(self.server.web_root, "large.bin"), "wb") as fixture:
+            fixture.write(data)
+        connection = self.connect()
+        try:
+            for start, end in ((1000, 1500000), (0, 2 * 1024 * 1024 + 4), (0, 1024 * 1024 - 1), (0, len(data) - 1)):
+                response = self.request("GET", "/large.bin", [("Range", "bytes=%d-%d" % (start, end))],
+                                        close=False, connection=connection)
+                self.assertEqual(response.status, 206)
+                self.assertTrue(response.body == data[start:end + 1], (start, end))
+            self.assert_full_get(self.request("GET", "/range.bin", connection=connection))
+        finally:
+            connection.close()
 
 
 if __name__ == "__main__":

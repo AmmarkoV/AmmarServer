@@ -9,3 +9,6 @@ __pycache__/
 # Runtime logs (log/placeholder is intentionally tracked)
 /log/
 /logs/
+
+# Lean build output
+/tests/proofs/lean/.lake/

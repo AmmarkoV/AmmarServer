@@ -71,6 +71,9 @@ int loadPostHeader(char * postHeaderFilename , struct post * ourPost , unsigned 
     InputParser_Destroy(ipc);
     fclose(fp);
 
+    //Lines injected before the line breaks were filtered may still be on disk , the name is only ever image_N.ext
+    if (strchr(ourPost->fileCachedName,'/')!=0) { ourPost->hasFile=0; ourPost->fileCachedName[0]=0; }
+
     //Older header_N files ( written before imagecached(...) existed ) never recorded the real on-disk filename ,
     //so fall back to guessing it from the original upload name for those only.
     if ( (ourPost->hasFile) && (strlen(ourPost->fileCachedName)==0) )

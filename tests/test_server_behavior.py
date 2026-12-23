@@ -12,6 +12,7 @@ from .harness import (
     ServerTestCase,
     make_request,
     multipart_body,
+    raw_exchange,
 )
 
 
@@ -35,6 +36,22 @@ class TestStaticServing(ServerTestCase):
                 response = self.request("GET", path)
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.header("content-type"), content_type)
+
+    def test_02b_embedded_icons(self):
+        icon = self.request("GET", "/_asvres_/up.gif")
+        self.assertEqual(icon.status, 200)
+        self.assertEqual(icon.header("content-type"), "image/gif")
+        self.assertTrue(icon.body.startswith(b"GIF8"))
+        head = self.request("HEAD", "/_asvres_/up.gif")
+        self.assertEqual(head.status, 200)
+        self.assertEqual(head.header("content-length"), str(len(icon.body)))
+        self.assertEqual(self.request("GET", "/_asvres_/nothing.gif").status, 404)
+
+    def test_02c_head_of_a_directory_listing_has_no_body(self):
+        reply = raw_exchange(self.port, make_request("HEAD", "/subdir/", [("Connection", "close")], port=self.port))
+        head, _, rest = reply.partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.1 200"), head)
+        self.assertEqual(rest, b"")
 
     def test_03_directory_listing(self):
         response = self.request("GET", "/subdir/")

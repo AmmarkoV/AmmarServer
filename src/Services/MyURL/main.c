@@ -588,7 +588,8 @@ void * serve_captcha_page(struct AmmServer_DynamicRequest  * rqst)
 
   rqst->contentSize=rqst->MAXcontentSize;
   AmmServer_Warning("doing captcha callback..");
-  AmmCaptcha_getCaptchaFrame(captchaID,rqst->content,&rqst->contentSize);
+  if (!AmmCaptcha_getCaptchaFrame(captchaID,rqst->content,&rqst->contentSize))
+   { rqst->contentSize=0; } //FIX : on failure contentSize stayed at MAXcontentSize and the whole buffer was sent as it was
   #else
    snprintf(rqst->content,rqst->MAXcontentSize,"ENABLE_CAPTCHA_SYSTEM");
    rqst->contentSize=strlen(rqst->content);

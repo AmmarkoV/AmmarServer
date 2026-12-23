@@ -28,6 +28,7 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 #include "apiProtocol.h"
 
+#include "../header_analysis/generic_header_tools.h"
 #include "../server_configuration.h"
 #include "../stringscanners/httpHeader.h"
 #include "../tools/http_tools.h"
@@ -367,8 +368,10 @@ static int FindRequestHeaderEnd(const char * buf,unsigned int length,unsigned in
 //of word-at-a-time comparisons ; the block is walked once here instead of once per later lookup. Values stay
 //where they are , pointers into the block with lengths , and the first occurrence wins , exactly as
 //AmmServer_APIRequestHeader reads a block one header at a time.
-static void FindKnownHeaders(const char * headers,unsigned int headersLength,struct AmmServer_APICachedHeaders * out)
+//Returns how many Content-Length and Transfer-Encoding headers there are , more than one is ambiguous framing.
+static unsigned int FindKnownHeaders(const char * headers,unsigned int headersLength,struct AmmServer_APICachedHeaders * out)
 {
+  unsigned int framingHeaders=0;
   memset(out,0,sizeof(*out));
 
   const char * line = headers;
@@ -396,18 +399,18 @@ static void FindKnownHeaders(const char * headers,unsigned int headersLength,str
              if (out->connection==0)       { valueOut=&out->connection;       lengthOut=&out->connectionLength;       nameLength=10; }
         break;
         case HTTPHEADER_TRANSFER_ENCODING :
+             ++framingHeaders;
              if (out->transferEncoding==0) { valueOut=&out->transferEncoding; lengthOut=&out->transferEncodingLength; nameLength=17; }
         break;
       };
 
      //Content-Length is in the scanner's post-header word set , not its header one , so it is the one name
      //checked here by hand - and only on a line that starts with something the scanner did not recognize.
-     if ( (id==0) && (out->contentLength==0) && (lineLength>14) && (line[14]==':') &&
+     if ( (id==0) && (lineLength>14) && (line[14]==':') &&
           (strncasecmp(line,"Content-Length",14)==0) )
       {
-        valueOut  = &out->contentLength;
-        lengthOut = &out->contentLengthLength;
-        nameLength = 14;
+        ++framingHeaders;
+        if (out->contentLength==0) { valueOut=&out->contentLength; lengthOut=&out->contentLengthLength; nameLength=14; }
       }
 
      if (valueOut!=0)
@@ -425,6 +428,7 @@ static void FindKnownHeaders(const char * headers,unsigned int headersLength,str
      if (lineEnd==end) { break; }
      line = lineEnd+1;
    }
+  return framingHeaders;
 }
 
 enum ApiFrameResult ApiProtocol_NextFrame(char * buf,unsigned int used,unsigned int offset,struct ApiFrame * frame)
@@ -442,21 +446,29 @@ enum ApiFrameResult ApiProtocol_NextFrame(char * buf,unsigned int used,unsigned 
   frame->request   = request;
   frame->headerEnd = headerEnd;
 
-  FindKnownHeaders(request,headerEnd,&frame->known);
+  //FIX (request smuggling) : a malformed header line and a second Content-Length or Transfer-Encoding used to be ignored ,
+  //a proxy in front of us can read either one differently and disagree about where this request ends.
+  if ( (!HTTPHeaderBlockIsWellFormed(request,headerEnd)) || (FindKnownHeaders(request,headerEnd,&frame->known)>1) )
+   {
+     frame->refuseStatus = 400;
+     return API_FRAME_REFUSED;
+   }
 
   //Content-Length is what says where this request ends and the next one begins. Guessing wrong about that
   //would desynchronize every request behind it on this connection , so a framing this cannot work out
   //exactly is refused instead ( and a REST API has no use for a chunked request body ).
-  if ( (frame->known.transferEncoding!=0) && (frame->known.transferEncodingLength>0) &&
-       (strncasecmp(frame->known.transferEncoding,"identity",8)!=0) )
+  //FIX : the whole value has to be "identity" , "identity, chunked" used to pass as well.
+  if ( (frame->known.transferEncoding!=0) &&
+       ( (frame->known.transferEncodingLength!=8) || (strncasecmp(frame->known.transferEncoding,"identity",8)!=0) ) )
    {
      frame->refuseStatus = 501;
      return API_FRAME_REFUSED;
    }
 
   unsigned long bodyLength=0;
-  if ( (frame->known.contentLength!=0) && (frame->known.contentLengthLength>0) )
+  if (frame->known.contentLength!=0)
    {
+     if (frame->known.contentLengthLength==0) { frame->refuseStatus = 400; return API_FRAME_REFUSED; }
      const char * contentLength = frame->known.contentLength;
      unsigned int valueLength = frame->known.contentLengthLength;
      unsigned int i=0;

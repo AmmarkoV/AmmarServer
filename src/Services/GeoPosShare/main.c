@@ -179,8 +179,9 @@ void * prepare_indexPage(struct AmmServer_DynamicRequest  * rqst)
 //This function prepares the content of  form context , ( content )
 void * prepare_interestPoints(struct AmmServer_DynamicRequest  * rqst)
 {
-  unsigned int pointsLength;
+  unsigned int pointsLength=0;
   char * points=AmmServer_ReadFileToMemory((char*)"db/points.txt",&pointsLength);
+  if (points==0) { rqst->contentSize=0; return 0; } //FIX : no point was ever stored , this copied from a null pointer
   if (pointsLength>rqst->MAXcontentSize) { pointsLength=rqst->MAXcontentSize; }
   memcpy(rqst->content,points,pointsLength);
   free(points);

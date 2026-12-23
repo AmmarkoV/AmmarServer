@@ -48,7 +48,7 @@ int loadSite( char * filename )
     AmmServer_ExecuteCommandLine(countBoardsCommand, what2GetBack , 1024 );
     numberOfElements = atoi(what2GetBack);
 
-    ourSite.boards = (struct board * ) malloc(sizeof(struct board) * MAX_BOARDS);
+    ourSite.boards = (struct board * ) calloc(MAX_BOARDS,sizeof(struct board)); //addBoardToSite() checks threads==0
     if (ourSite.boards == 0 ) { fprintf(stderr,"Cannot allocate memory to hold boards , failed to load "); return 0; }
 
     ourSite.maxNumberOfBoards = MAX_BOARDS;
@@ -143,6 +143,23 @@ int unloadSite()
 }
 
 
+
+
+//FIX : every board numbers its threads from 000000001 , but they were stored by that name alone , so of all the threads
+//sharing a number on different boards only one could be opened. The key is now board/thread ( neither can contain a / ).
+int addThreadToHashMap( const char * boardName , const char * threadName , unsigned long encodedThread )
+{
+  char key[MAX_STRING_SIZE*2]={0};
+  snprintf(key,sizeof(key),"%s/%s",boardName,threadName);
+  return hashMap_AddULong(threadHashMap,key,encodedThread);
+}
+
+int findThreadInHashMap( const char * boardName , const char * threadName , unsigned long * encodedThread )
+{
+  char key[MAX_STRING_SIZE*2]={0};
+  snprintf(key,sizeof(key),"%s/%s",boardName,threadName);
+  return hashMap_GetULongPayload(threadHashMap,key,encodedThread);
+}
 
 
 void fillTimestampNow( struct timestamp * t )

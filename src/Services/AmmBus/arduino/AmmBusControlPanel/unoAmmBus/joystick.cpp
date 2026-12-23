@@ -42,12 +42,12 @@ int joystickValveTimeHandler(
   {
     case JOYSTICK_NONE : break;  
     case JOYSTICK_UP : 
-     valvesTimes[valve]+=5;
+     if (valvesTimes[valve]<=250) { valvesTimes[valve]+=5; } //FIX : a byte , it wrapped around
      *idleTicks=0;
     break;
     //-------------------------    
     case JOYSTICK_DOWN : 
-     valvesTimes[valve]-=5; 
+     if (valvesTimes[valve]>=5)   { valvesTimes[valve]-=5; } //FIX : below 0 it became 251 minutes or more of water
      *idleTicks=0;
     break;
     //-------------------------

@@ -23,6 +23,8 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <pthread.h>
 #include "../../AmmServerlib/AmmServerlib.h"
 
 #include "state.h"
@@ -42,7 +44,10 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 #define DEFAULT_BINDING_PORT 8080  // <--- Change this to 80 if you want to bind to the default http port..!
 #define ADMIN_BINDING_PORT 8080
 
-#define WEBSERVERROOT "data/"
+#define DATAROOT "data/"
+//FIX : data/ used to be the web root , so anyone could download the header_N and status.ini files , with the password of every post.
+//The web root is now an empty directory , and the only files that leave data/ are the ones handed out below.
+#define WEBSERVERROOT "www/"
 char webserver_root[MAX_FILE_PATH]=WEBSERVERROOT; // <- change this to the directory that contains your content if you dont want to use the default public_html dir..
 char templates_root[MAX_FILE_PATH]=WEBSERVERROOT "/templates/";
 
@@ -54,6 +59,9 @@ struct AmmServer_RH_Context threadView={0};
 struct AmmServer_RH_Context postReceiver={0};
 struct AmmServer_RH_Context deletePostView={0};
 struct AmmServer_RH_Context captchaView={0};
+struct AmmServer_RH_Context bannerView={0};
+struct AmmServer_RH_Context emptyImageView={0};
+struct AmmServer_RH_Context imageView={0};
 
 
 /* The data directory and the AmmCaptcha assets live at fixed places relative to the
@@ -75,7 +83,7 @@ void resolveDataRoot()
 
   if (strlen(exePath)+strlen(CAPTCHA_DICTIONARY_PATH) >= MAX_DATA_ROOT) { return; }
 
-  snprintf(dataRoot,MAX_DATA_ROOT,"%s" WEBSERVERROOT,exePath);
+  snprintf(dataRoot,MAX_DATA_ROOT,"%s" DATAROOT,exePath);
   snprintf(webserver_root,MAX_FILE_PATH,"%s" WEBSERVERROOT,exePath);
   snprintf(templates_root,MAX_FILE_PATH,"%s" WEBSERVERROOT "/templates/",exePath);
   snprintf(captchaFontPath,MAX_FILE_PATH,"%s" CAPTCHA_FONT_PATH,exePath);
@@ -93,7 +101,54 @@ void * serve_captcha_page(struct AmmServer_DynamicRequest * rqst)
   //The encoder needs the REAL capacity of rqst->content : the server hands the callback a contentSize
   //of 0 ( capacity lives in MAXcontentSize ) , and BasicImaging's strict memory API rightly rejects 0.
   rqst->contentSize=rqst->MAXcontentSize;
-  AmmCaptcha_getCaptchaFrame(captchaID,rqst->content,&rqst->contentSize);
+  if (!AmmCaptcha_getCaptchaFrame(captchaID,rqst->content,&rqst->contentSize))
+   { rqst->contentSize=0; } //FIX : on failure contentSize stayed at MAXcontentSize and the whole buffer was sent as it was
+  return 0;
+}
+
+
+//FIX : pages are prepared by many threads at once , and nothing stopped a reply from being deleted ( and its text freed )
+//while another client's page was being made out of it , or two new posts from taking the same place in a thread.
+static pthread_mutex_t siteLock = PTHREAD_MUTEX_INITIALIZER;
+#define WITH_SITE_LOCK(name,callback) \
+ static void * name(struct AmmServer_DynamicRequest * rqst) \
+ { \
+   pthread_mutex_lock(&siteLock); \
+   void * result = callback(rqst); \
+   pthread_mutex_unlock(&siteLock); \
+   return result; \
+ }
+
+WITH_SITE_LOCK(lockedThreadIndexView,prepareThreadIndexView)
+WITH_SITE_LOCK(lockedThreadView,prepareThreadView)
+WITH_SITE_LOCK(lockedPostReceiver,processPostReceiver)
+WITH_SITE_LOCK(lockedDeletePost,processDeletePost)
+
+
+//Streams a file of data/ , the content type follows its extension
+static void serveDataFile(struct AmmServer_DynamicRequest * rqst,const char * name)
+{
+  char path[MAX_FILE_PATH*2]={0};
+  snprintf(path,sizeof(path),"%s%s",dataRoot,name);
+  if (!AmmServer_DynamicRequestReturnFile(rqst,path)) { rqst->headerResponse=404; rqst->contentSize=0; }
+}
+static void * banner_callback(struct AmmServer_DynamicRequest * rqst) { serveDataFile(rqst,"banner.jpg"); return 0; }
+static void * emptyImage_callback(struct AmmServer_DynamicRequest * rqst) { serveDataFile(rqst,"empty.png"); return 0; }
+
+//image.html?board=b&thread=000000001&file=image_0.jpg , only the images of a thread and nothing else that is stored next to them
+static void * image_callback(struct AmmServer_DynamicRequest * rqst)
+{
+  char board[MAX_STRING_SIZE]={0};
+  char thread[MAX_STRING_SIZE]={0};
+  char file[MAX_STRING_SIZE]={0};
+  if ( (!_GETcpy(rqst,"board",board,sizeof(board))) || (!_GETcpy(rqst,"thread",thread,sizeof(thread))) || (!_GETcpy(rqst,"file",file,sizeof(file))) ||
+       (strchr(board,'/')!=0) || (strchr(thread,'/')!=0) || (strchr(file,'/')!=0) || (board[0]=='.') || (thread[0]=='.') ||
+       ( (strncmp(file,"image_",6)!=0) && (strncmp(file,"thumb_",6)!=0) ) )
+   { rqst->headerResponse=404; rqst->contentSize=0; return 0; }
+
+  char name[MAX_STRING_SIZE*3+16]={0};
+  snprintf(name,sizeof(name),"board/%s/%s/%s",board,thread,file);
+  serveDataFile(rqst,name);
   return 0;
 }
 
@@ -106,14 +161,17 @@ void init_dynamic_content()
   //longer be one buffer shared/cached across every visitor - each client needs its own copy with its own token
   //baked in ( same switch MyURL's create_url made ). useSessionLifecycle issues/reads the session cookie that
   //the token is bound to ; postReceiver needs it too so AmmServer_ValidateCSRFToken can read that same session.
-  AmmServer_AddResourceHandler(default_server,&threadIndexView,"/threadIndexView.html",46096,0,&prepareThreadIndexView,DIFFERENT_PAGE_FOR_EACH_CLIENT);
-  AmmServer_AddResourceHandler(default_server,&threadView,"/threadView.html",46096,0,&prepareThreadView,DIFFERENT_PAGE_FOR_EACH_CLIENT);
-  AmmServer_AddResourceHandler(default_server,&postReceiver,"/postReceiver.html",4096,0,&processPostReceiver,DIFFERENT_PAGE_FOR_EACH_CLIENT|ENABLE_RECEIVING_FILES);
-  AmmServer_AddResourceHandler(default_server,&deletePostView,"/deletePost.html",4096,0,&processDeletePost,DIFFERENT_PAGE_FOR_EACH_CLIENT);
+  AmmServer_AddResourceHandler(default_server,&threadIndexView,"/threadIndexView.html",46096,0,&lockedThreadIndexView,DIFFERENT_PAGE_FOR_EACH_CLIENT);
+  AmmServer_AddResourceHandler(default_server,&threadView,"/threadView.html",46096,0,&lockedThreadView,DIFFERENT_PAGE_FOR_EACH_CLIENT);
+  AmmServer_AddResourceHandler(default_server,&postReceiver,"/postReceiver.html",4096,0,&lockedPostReceiver,DIFFERENT_PAGE_FOR_EACH_CLIENT|ENABLE_RECEIVING_FILES);
+  AmmServer_AddResourceHandler(default_server,&deletePostView,"/deletePost.html",4096,0,&lockedDeletePost,DIFFERENT_PAGE_FOR_EACH_CLIENT);
   threadIndexView.requestContext.useSessionLifecycle=1;
   threadView.requestContext.useSessionLifecycle=1;
   postReceiver.requestContext.useSessionLifecycle=1;
 
+  AmmServer_AddResourceHandler(default_server,&bannerView,"/banner.jpg",4096,0,&banner_callback,DIFFERENT_PAGE_FOR_EACH_CLIENT);
+  AmmServer_AddResourceHandler(default_server,&emptyImageView,"/empty.png",4096,0,&emptyImage_callback,DIFFERENT_PAGE_FOR_EACH_CLIENT);
+  AmmServer_AddResourceHandler(default_server,&imageView,"/image.html",4096,0,&image_callback,DIFFERENT_PAGE_FOR_EACH_CLIENT);
   AmmServer_AddResourceHandler(default_server,&captchaView,"/captcha.jpg",MAX_CAPTCHA_JPG_SIZE,0,&serve_captcha_page,DIFFERENT_PAGE_FOR_EACH_CLIENT);
   AmmServer_DoNOTCacheResourceHandler(default_server,&captchaView);
 
@@ -140,6 +198,9 @@ void close_dynamic_content()
     AmmServer_RemoveResourceHandler(default_server,&postReceiver,1);
     AmmServer_RemoveResourceHandler(default_server,&deletePostView,1);
     AmmServer_RemoveResourceHandler(default_server,&captchaView,1);
+    AmmServer_RemoveResourceHandler(default_server,&bannerView,1);
+    AmmServer_RemoveResourceHandler(default_server,&emptyImageView,1);
+    AmmServer_RemoveResourceHandler(default_server,&imageView,1);
 
 }
 
@@ -163,6 +224,9 @@ int main(int argc, char *argv[])
 
     unsigned int port=DEFAULT_BINDING_PORT;
 
+
+    mkdir(webserver_root,0755); //Already there is the normal case , not an error..
+    if (!AmmServer_AddTrustedStreamDirectory(dataRoot)) { AmmServer_Error("Cannot serve files from %s\n",dataRoot); exit(1); }
 
     default_server = AmmServer_StartWithArgs(
                                              "habchan",

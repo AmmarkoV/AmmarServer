@@ -11,6 +11,7 @@
 
 #include "state.h"
 #include "../../InputParser/InputParser_C.h"
+#include "../../AmmServerlib/tools/http_tools.h" //AmmServer_GenerateSecureToken()
 
 struct poll polls[MAX_POLLS]={{{0}}};
 unsigned int numberOfPolls=0;
@@ -20,19 +21,12 @@ char dataRoot[MAX_DATA_ROOT]="data/";
 
 struct AmmServer_Instance * default_server=0;
 
-static unsigned int tokenSeeded=0;
-
 void generateRandomToken(char * out , unsigned int outSize)
 {
-  if (!tokenSeeded) { srand((unsigned int)time(0) ^ (unsigned int)getpid()); tokenSeeded=1; }
-
-  static const char alphabet[]="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-  unsigned int len = outSize-1;
-  if (len>39) { len=39; }
-
-  unsigned int i=0;
-  for (i=0; i<len; i++) { out[i]=alphabet[rand()%62]; }
-  out[len]=0;
+  //FIX : this is the only thing protecting a poll's manage page , and it was made with rand() seeded with the time and
+  //the process id , which can be guessed. An empty token ( on failure ) is never accepted , see isOwnerTokenValid()
+  out[0]=0;
+  if (!AmmServer_GenerateSecureToken(out,outSize,24)) { out[0]=0; }
 }
 
 
@@ -377,6 +371,7 @@ int loadAllPolls()
 
   char pollsDir[MAX_FILE_PATH]={0};
   snprintf(pollsDir,sizeof(pollsDir),"%spolls",dataRoot);
+  mkdir(pollsDir,0755); //Not part of the repository , without it no poll could be created. Already there is the normal case
 
   DIR * dp = opendir(pollsDir);
   if (dp==0) { fprintf(stderr,"Cannot open %s directory\n",pollsDir); return 0; }

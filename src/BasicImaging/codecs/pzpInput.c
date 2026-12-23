@@ -51,7 +51,7 @@ int ReadPZP(const char *filename, struct Image *pic)
     pic->width = width;
     pic->height = height;
     pic->channels = channelsExternal;
-    pic->bitsperpixel = bitsperpixelExternal * channelsExternal;
+    pic->bitsperpixel = bitsperpixelExternal; //Bits per channel , like the other readers
     pic->image_size = width * height * (bitsperpixelExternal / 8) * channelsExternal;
 
     return 1;
@@ -80,7 +80,7 @@ int ReadPZPMemory(const char *mem, unsigned int memSize, struct Image *pic)
     pic->width = width;
     pic->height = height;
     pic->channels = channelsExternal;
-    pic->bitsperpixel = bitsperpixelExternal * channelsExternal;
+    pic->bitsperpixel = bitsperpixelExternal; //Bits per channel , like the other readers
     pic->image_size = width * height * (bitsperpixelExternal / 8) * channelsExternal;
 
     return 1;

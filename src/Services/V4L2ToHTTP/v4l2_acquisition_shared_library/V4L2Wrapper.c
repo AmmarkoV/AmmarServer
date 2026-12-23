@@ -282,6 +282,29 @@ int VideoInput_OpenFeed(int inpt,char * viddev,int width,int height,int bitdepth
       if ( setfmt_v4l2intf(&camera_feeds[inpt].v4l2_interface,camera_feeds[inpt].fmt) == 0 )
                 { fprintf(stderr,"Device does not support settings:\n"); return 0; } else
                  {
+                    //FIX : a driver that can't do the requested size picks the nearest one and still reports success , so ask what
+                    //we really got , decoding width*height of the requested size read past the end of a smaller camera frame
+                    struct v4l2_format actual;
+                    CLEAR (actual);
+                    actual.type = camera_feeds[inpt].fmt.type;
+                    if ( !getfmt_v4l2intf(&camera_feeds[inpt].v4l2_interface,&actual) ) { fprintf(stderr,"Could not get the format of the device..\n"); return 0; }
+                    if ( actual.fmt.pix.pixelformat != (unsigned int) camera_feeds[inpt].input_pixel_format )
+                                                                                         { fprintf(stderr,"Device does not support the pixel format\n"); return 0; }
+                    if ( (actual.fmt.pix.width!=(unsigned int) width) || (actual.fmt.pix.height!=(unsigned int) height) )
+                    {
+                      width=actual.fmt.pix.width; height=actual.fmt.pix.height;
+                      fprintf(stderr,"Device uses %dx%d instead of the requested size\n",width,height);
+                      camera_feeds[inpt].width=width;
+                      camera_feeds[inpt].height=height;
+                      camera_feeds[inpt].size_of_frame=width*height*(bitdepth/8);
+                      if (camera_feeds[inpt].decoded_pixels!=0)
+                       {
+                         free(camera_feeds[inpt].decoded_pixels);
+                         camera_feeds[inpt].decoded_pixels = (char * ) calloc( (width*height*3) + 1 , 1);
+                         if (camera_feeds[inpt].decoded_pixels==0) { fprintf(stderr,"Error allocating memory for DECODER TO RGB 24 structure"); return 0; }
+                       }
+                    }
+
                     if (VIDEOINPUT_DEBUG) { fprintf(stderr,"No errors , starting camera %u / locking memory..!",inpt); }
 
                     //This doesnt work as expected

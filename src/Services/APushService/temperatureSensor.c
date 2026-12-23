@@ -159,6 +159,11 @@ int temperatureSensorAlarmCallback(struct deviceObject *device, struct AmmServer
          {
             fprintf(stderr,"Failed to log Emergency temperature..!\n");
          }
+   } else
+   {
+     //FIX : without both values the checks below read uninitialized variables ( and could send an alarm e-mail )
+     generalFailureResponseToRequest(rqst);
+     return 0;
    }
 
 

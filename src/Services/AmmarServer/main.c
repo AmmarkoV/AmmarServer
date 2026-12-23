@@ -144,9 +144,12 @@ void * prepare_chatbox_content_callback(struct AmmServer_DynamicRequest  * rqst)
                     fprintf(chatlog,"%s : %s <br>",username,comment);
                     fclose(chatlog);
 
-                    strcat(rqst->content,"<form name=\"input\" action=\"chatbox.html\" method=\"post\">");
+                    strcat(rqst->content,"<form name=\"input\" action=\"chatbox.html\" method=\"post\" enctype=\"multipart/form-data\">");
                     strcat(rqst->content,"  Username: <input type=\"text\" name=\"user\" readonly=\"readonly\" value =\"");
-                    strcat(rqst->content,username);
+                    //FIX : a " passes the check above and ended the value attribute
+                    char safeUsername[6*256]={0};
+                    AmmServer_HTMLEscape(username,safeUsername,sizeof(safeUsername));
+                    strcat(rqst->content,safeUsername);
                     strcat(rqst->content,"\" />Comment: <input type=\"text\" name=\"comment\" /><input type=\"submit\" value=\"Send\" /></form><br>\n");
                     default_post_form=0;
                   }
@@ -160,7 +163,7 @@ void * prepare_chatbox_content_callback(struct AmmServer_DynamicRequest  * rqst)
 
   if (default_post_form)
     {
-      strcat(rqst->content,"<form name=\"input\" action=\"chatbox.html\" method=\"post\">");
+      strcat(rqst->content,"<form name=\"input\" action=\"chatbox.html\" method=\"post\" enctype=\"multipart/form-data\">");
       strcat(rqst->content,"Username: <input type=\"text\" name=\"user\" />");
       strcat(rqst->content,"Comment: <input type=\"text\" name=\"comment\" /><input type=\"submit\" value=\"Send\" /></form><br>\n");
      }
@@ -222,7 +225,7 @@ void * prepare_form_content_callback(struct AmmServer_DynamicRequest  * rqst)
 
   strncpy(rqst->content,"<html><body> \
   <form name=\"input\" action=\"formtest.html\" method=\"get\">Username: <input type=\"text\" name=\"user\" />Comment: <input type=\"text\" name=\"comment\" /><input type=\"submit\" value=\"Submit\" /></form> \
-  <br><br><br><form name=\"input\" action=\"formtest.html\" method=\"post\">Username: <input type=\"text\" name=\"user\" /><input type=\"submit\" value=\"Submit\" /> \
+  <br><br><br><form name=\"input\" action=\"formtest.html\" method=\"post\" enctype=\"multipart/form-data\">Username: <input type=\"text\" name=\"user\" /><input type=\"submit\" value=\"Submit\" /> \
   <input type=\"checkbox\" name=\"vehicle\" value=\"Bike\" /> I have a bike<br /><input type=\"checkbox\" name=\"vehicle\" value=\"Car\" /> I have a car &nbsp; \
   <input type=\"file\" name=\"testfile\" size=\"chars\"><br></form><br><br><br>",rqst->MAXcontentSize);
 
@@ -237,7 +240,10 @@ void * prepare_form_content_callback(struct AmmServer_DynamicRequest  * rqst)
           {
             if ( _POSTcpy(rqst,"user",username,256) )
              {
-               strcat(rqst->content,"GOT A POST USERNAME !!!  : "); strcat(rqst->content,username); strcat(rqst->content," ! ! <br>");
+               //FIX : the name was echoed as it came , markup and scripts included
+               char safeUsername[6*256]={0};
+               AmmServer_HTMLEscape(username,safeUsername,sizeof(safeUsername));
+               strcat(rqst->content,"GOT A POST USERNAME !!!  : "); strcat(rqst->content,safeUsername); strcat(rqst->content," ! ! <br>");
              }
             free(username);
           }
@@ -252,7 +258,10 @@ void * prepare_form_content_callback(struct AmmServer_DynamicRequest  * rqst)
           {
             if ( _GETcpy(rqst,"user",username,256) )
              {
-               strcat(rqst->content,"GOT A GET USERNAME !!!  : "); strcat(rqst->content,username); strcat(rqst->content," ! ! <br>");
+               //FIX : the name was echoed as it came , markup and scripts included
+               char safeUsername[6*256]={0};
+               AmmServer_HTMLEscape(username,safeUsername,sizeof(safeUsername));
+               strcat(rqst->content,"GOT A GET USERNAME !!!  : "); strcat(rqst->content,safeUsername); strcat(rqst->content," ! ! <br>");
              }
             free(username);
           }

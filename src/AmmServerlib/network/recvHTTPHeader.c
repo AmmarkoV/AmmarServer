@@ -58,6 +58,12 @@ static int ValidateParsedRequest(struct AmmServer_Instance * instance,struct HTT
 
   if ( (output->requestType==BAD) || (output->requestType==NONE) ) { return 1; } //The normal pipeline answers these
 
+  if (!HTTPHeaderBlockIsWellFormed(output->headerRAW,output->headerRAWHeadSize+1))
+   {
+     AmmServer_Warning("Request has a malformed header line\n");
+     return AbortRequestWithError(instance,transaction,400);
+   }
+
   if (output->hostHeaderCount>1)
    {
      AmmServer_Warning("Request has more than one Host header\n");

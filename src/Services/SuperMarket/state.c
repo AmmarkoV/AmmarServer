@@ -8,10 +8,9 @@
 #include <sys/stat.h>
 #include <sys/file.h>
 #include <fcntl.h>
+#include <sys/random.h>
 
 #include "state.h"
-
-static unsigned int tokenSeeded=0;
 
 //Starter history for a brand-new list , kept in step with configuration.default.php SEED_STAPLES
 //These all begin checked ( "in the basket" ) , so the active list is clean but re-adding a known name is instant
@@ -80,9 +79,14 @@ int sanitizeItemID(const char * in,char * out,unsigned int outSize)
 void generateHexID(char * out,unsigned int hexChars)
 {
   static const char hexAlphabet[]="0123456789abcdef";
-  if (!tokenSeeded) { srand( (unsigned int) time(0) ^ (unsigned int) getpid() ); tokenSeeded=1; }
+  //FIX : knowing the token is all it takes to open a list , and rand() seeded with the time and the process id can be guessed
   unsigned int i=0;
-  for (i=0; i<hexChars; i++) { out[i]=hexAlphabet[rand()%16]; }
+  for (i=0; i<hexChars; i++)
+  {
+    unsigned char random=0;
+    if (getrandom(&random,1,0)!=1) { random=(unsigned char) rand(); }
+    out[i]=hexAlphabet[random%16];
+  }
   out[hexChars]=0;
 }
 

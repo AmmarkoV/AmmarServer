@@ -224,6 +224,7 @@ int astringReplaceAllInstancesOfVarInMemoryFile(struct AmmServer_MemoryHandler *
         if ( astringInjectDataToMemoryHandlerOffset(mh,&offset,var,value) )
         {
             --remainingInstances;
+            offset+=strlen(value); //FIX : continue after the value , one that contains var used to be expanded into itself
         }
         else
         {

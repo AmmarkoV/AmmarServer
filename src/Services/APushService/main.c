@@ -66,8 +66,9 @@ int authenticateDevice(struct AmmServer_DynamicRequest  * rqst,deviceID * devID)
   char deviceSerial[129]={0};
   char devicePublicKey[32]={0};
 
-  if ( _GETcpy(rqst,"s",deviceSerial,128) )        { fprintf(stderr,"Device %s connected\n",deviceSerial); haveDeviceSerial=1; }
-  if ( _GETcpy(rqst,"k",devicePublicKey,128) )     { haveDeviceKey=1; }
+  if ( _GETcpy(rqst,"s",deviceSerial,sizeof(deviceSerial)) )        { fprintf(stderr,"Device %s connected\n",deviceSerial); haveDeviceSerial=1; }
+  //FIX : up to 128 bytes of whatever the client sent as k were copied in these 32 , overwriting the stack
+  if ( _GETcpy(rqst,"k",devicePublicKey,sizeof(devicePublicKey)) )     { haveDeviceKey=1; }
 
   if ( (haveDeviceSerial)||(haveDeviceKey) )
   {

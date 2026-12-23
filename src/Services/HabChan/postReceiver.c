@@ -12,6 +12,13 @@
 #include "../../AmmServerlib/AmmServerlib.h"
 #include "../../AmmCaptcha/AmmCaptcha.h"
 
+//FIX : these fields are saved one per line in header_N / status.ini , so a line break in them added lines of the poster's
+//choice there. After a restart an imagecached(../../file) line made deleting that post delete the file it names.
+static void keepOnOneLine(char * str)
+{
+  for (; *str!=0; str++) { if ( ((unsigned char) *str<' ') || (*str==127) ) { *str=' '; } }
+}
+
 void * processPostReceiver(struct AmmServer_DynamicRequest  * rqst)
 {
    //board=b&replythread=new&name=tettee&s=ttete&message=etetete&imagefile=&postpassword=tetetet
@@ -56,6 +63,11 @@ void * processPostReceiver(struct AmmServer_DynamicRequest  * rqst)
      }
    }
 
+   keepOnOneLine(newPost.op);
+   keepOnOneLine(newPost.password);
+   keepOnOneLine(newPost.fileOriginalName);
+   keepOnOneLine(subject);
+
    //Every check below runs in order and the first one that fails wins , so the visitor is told exactly
    //what went wrong instead of a single generic "Incorrect post" for every possible reason.
    char csrfToken[64]={0};
@@ -97,7 +109,7 @@ void * processPostReceiver(struct AmmServer_DynamicRequest  * rqst)
    } else
    {
      if ( ! ( hashMap_GetULongPayload(boardHashMap,boardName,&boardIndex) &&
-              hashMap_GetULongPayload(threadHashMap,replyThread,&encodedThread) &&
+              findThreadInHashMap(boardName,replyThread,&encodedThread) &&
               ( (encodedThread / MAX_THREADS_PER_BOARD) == boardIndex ) ) )
      {
        failureReason = "Thread not found";

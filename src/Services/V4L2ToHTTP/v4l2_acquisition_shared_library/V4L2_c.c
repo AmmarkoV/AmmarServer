@@ -100,7 +100,7 @@ int setctrl_v4l2intf(struct V4L2_c_interface * v4l2_interface,struct v4l2_contro
 /* Get control information on brightness, contrast, saturation, etc. see: http://staff.science.uva.nl/~bterwijn/Projects/V4L2/v4l2_website/v4l2spec.bytesex.org/spec-single/v4l2.html#V4L2-VIDIOC_G_CTRL */
 int getctrl_v4l2intf(struct V4L2_c_interface * v4l2_interface,struct v4l2_control *control)
 {
-  if (-1 == xioctl (v4l2_interface->fd, VIDIOC_G_CTRL, &control)) { return 0; } else { return 1; }
+  if (-1 == xioctl (v4l2_interface->fd, VIDIOC_G_CTRL, control)) { return 0; } else { return 1; }
 }
 
 

@@ -46,7 +46,7 @@ static void buildImageBlock(char * imageBlock , unsigned int imageBlockSize , co
   const char * displaySrc = AmmServer_FileExists(thumbPath) ? thumbName : p->fileCachedName;
 
   snprintf(imageBlock,imageBlockSize,
-           "<a href=\"board/%s/%s/%s\" target=\"_new\"><img src=\"board/%s/%s/%s\" height=\"200\"></a>",
+           "<a href=\"image.html?board=%s&thread=%s&file=%s\" target=\"_new\"><img src=\"image.html?board=%s&thread=%s&file=%s\" height=\"200\"></a>",
            boardName,threadName,p->fileCachedName,
            boardName,threadName,displaySrc);
 }
@@ -57,7 +57,7 @@ static void appendDeleteForm(char * buffer , unsigned int bufferCapacity , const
 {
   char chunk[700]={0};
   snprintf(chunk,sizeof(chunk),
-           "<form action=\"deletePost.html\" method=\"post\" style=\"display:inline\">"
+           "<form action=\"deletePost.html\" method=\"post\" enctype=\"multipart/form-data\" style=\"display:inline\">"
            "<input type=\"hidden\" name=\"board\" value=\"%s\">"
            "<input type=\"hidden\" name=\"thread\" value=\"%s\">"
            "<input type=\"hidden\" name=\"postindex\" value=\"%u\">"
@@ -327,7 +327,7 @@ void * prepareThreadIndexView(struct AmmServer_DynamicRequest  * rqst)
                    return 0;
                 } else
                 {
-                  strcat(rqst->content,"No BOARD  , denied!!!  <BR> ");
+                  AmmServer_Warning("No such board\n"); //Was appended to a page that is overwritten below anyway
                 }
              }
 
@@ -349,7 +349,7 @@ void * prepareThreadView(struct AmmServer_DynamicRequest  * rqst)
      if ( hashMap_GetULongPayload(boardHashMap,boardID,&boardIndex) )
      {
        unsigned long encoded=0;
-       if ( hashMap_GetULongPayload(threadHashMap,threadID,&encoded) )
+       if ( findThreadInHashMap(boardID,threadID,&encoded) )
        {
          unsigned long threadBoardIndex = encoded / MAX_THREADS_PER_BOARD;
          unsigned long threadSlot       = encoded % MAX_THREADS_PER_BOARD;
@@ -554,7 +554,7 @@ int addThreadToBoard( const char * boardName , const char * threadName )
   {
     //Payload encodes both which board and which slot , so a later lookup by thread name alone
     //( from postReceiver / threadView ) can find it again , regardless of how threadHashMap gets sorted internally
-    hashMap_AddULong(threadHashMap,threadName,(unsigned long)boardID * MAX_THREADS_PER_BOARD + slot);
+    addThreadToHashMap(boardName,threadName,(unsigned long)boardID * MAX_THREADS_PER_BOARD + slot);
     ++ourBoard->currentThreads;
     return 1;
   }
@@ -595,7 +595,16 @@ int createThread(
 
   char dirPath[MAX_FILE_PATH*2]={0};
   snprintf(dirPath,sizeof(dirPath),"%sboard/%s/%s",dataRoot,boardName,threadName);
-  if ( mkdir(dirPath,0755) != 0 )
+  int dirResult = mkdir(dirPath,0755);
+  //FIX : a leftover directory ( e.g. a thread that could not be loaded ) made this fail for every new thread of the board
+  while ( (dirResult!=0) && (errno==EEXIST) )
+  {
+    ++ourBoard->threadUID;
+    snprintf(threadName,MAX_STRING_SIZE,"%09u",ourBoard->threadUID);
+    snprintf(dirPath,sizeof(dirPath),"%sboard/%s/%s",dataRoot,boardName,threadName);
+    dirResult = mkdir(dirPath,0755);
+  }
+  if ( dirResult != 0 )
   {
     fprintf(stderr,"createThread : cannot create directory `%s` (%s)\n",dirPath,strerror(errno));
     return 0;
@@ -630,7 +639,7 @@ int createThread(
     return 0;
   }
 
-  hashMap_AddULong(threadHashMap,threadName,(unsigned long)boardID * MAX_THREADS_PER_BOARD + slot);
+  addThreadToHashMap(boardName,threadName,(unsigned long)boardID * MAX_THREADS_PER_BOARD + slot);
   ++ourBoard->threadUID;
   ++ourBoard->currentThreads;
 

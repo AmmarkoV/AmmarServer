@@ -2,6 +2,9 @@
 for: cookies, sessions, GET+POST fields in one handler, and API mode on both
 the epoll layer and io_uring.  Driven through tests/fixtures/testservice.c."""
 
+import os
+import socket
+import time
 import unittest
 
 from tests.harness import (
@@ -40,6 +43,18 @@ class TestCookiesAndFields(ServerTestCase):
         self.assertEqual(response.status, 200)
         cookies = response.header_all("Set-Cookie")
         self.assertTrue(any(cookie.startswith("flavor=vanilla") for cookie in cookies), cookies)
+
+    def test_05b_cookie_value_cannot_add_headers(self):
+        for value in ("a\r\nX-Injected: 1", "a\nX-Injected: 1"):
+            body = multipart_body(field="set", value=value)
+            response = self.request(
+                "POST", "/cookie.html",
+                [("Content-Type", "multipart/form-data; boundary=%s" % MULTIPART_BOUNDARY),
+                 ("Content-Length", str(len(body)))],
+                body,
+            )
+            self.assertEqual(response.status, 200)
+            self.assertIsNone(response.header("x-injected"), value)
 
     def test_06_many_cookies(self):
         cookie = "; ".join("c%u=%u" % (i, i) for i in range(200)) + "; flavor=last"
@@ -103,6 +118,23 @@ class TestCookiesAndFields(ServerTestCase):
         self.assertIn(b"a=[nested]", response.body)
         # ... but other names in that folder are still not served
         self.assertNotEqual(self.request("GET", "/virtual/folder/other").status, 200)
+
+
+    def post_part(self, disposition, content):
+        body = b"--BND\r\nContent-Disposition: form-data; %s\r\n\r\n%s\r\n--BND--\r\n" % (disposition, content)
+        response = self.request(
+            "POST", "/size.html",
+            [("Content-Type", "multipart/form-data; boundary=BND"), ("Content-Length", str(len(body)))], body)
+        self.assertEqual(response.status, 200)
+        return response.body
+
+    def test_11_part_content_is_not_altered(self):
+        # Every trailing line break used to be removed, and the content used to
+        # end at the boundary's text even without a delimiter line around it.
+        for content in (b"", b"hello", b"hello\n", b"hello\r\n\r\n", b"\n", b"a BND b", b"a --BND b"):
+            for disposition in (b'name="b"; filename="f"', b'filename="f"; name="b"', b'name="b"'):
+                with self.subTest(content=content, disposition=disposition):
+                    self.assertEqual(self.post_part(disposition, content), b"%d:[%s]" % (len(content), content))
 
 
 class TestSessions(ServerTestCase):
@@ -193,6 +225,24 @@ class ApiTests:
             connection.close()
         self.assertEqual(self.request("GET", "/item/7").body, b'{"item":7}')
 
+    def test_08_ambiguous_framing_is_refused(self):
+        for lines in (
+            b"Content-Length: 5\r\nContent-Length: 0\r\n",
+            b"Content-Length:\r\n",
+            b"Content-Length : 5\r\n",
+            b"X-Test: a\rContent-Length: 5\r\n",
+            b"Transfer-Encoding: identity\r\nTransfer-Encoding: chunked\r\n",
+            b"Transfer-Encoding: identity, chunked\r\n",
+            b"Content-Length: 5\r\nTransfer-Encoding: identity\r\n",
+        ):
+            with self.subTest(lines=lines):
+                connection = RawConnection(self.port)
+                try:
+                    connection.send(b"POST /echo HTTP/1.1\r\nHost: x\r\n" + lines + b"\r\nhello")
+                    self.assertIn(connection.read_response("POST").status, (400, 501))
+                finally:
+                    connection.close()
+
 
 def websocket_upgrade(key, path="/ws", version="13", connection="keep-alive, Upgrade", key_header="Sec-WebSocket-Key"):
     return ("GET %s HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: %s\r\n"
@@ -234,6 +284,35 @@ class TestApiEpoll(ApiTests, ServerTestCase):
         self.assertIn(b"\r\nUpgrade: websocket", head)
         text = b"ws path=/ws user=tester leftover="
         self.assertEqual(rest, bytes([0x81, len(text)]) + text)
+
+    def test_19_half_closed_client_that_does_not_read_costs_no_cpu(self):
+        def cpu_ticks():
+            with open("/proc/%d/stat" % self.server.process.pid) as stat:
+                fields = stat.read().rsplit(")", 1)[1].split()
+            return int(fields[11]) + int(fields[12])
+
+        body = b"A" * 30000
+        request = make_request("POST", "/echo", [("Content-Length", str(len(body)))], body, port=self.port)
+        # Enough unread responses to fill the server's send buffer , few enough
+        # requests for the FIN to still reach it.
+        for count in (60, 80, 100):
+            connection = socket.socket()
+            try:
+                connection.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                connection.settimeout(1.0)
+                connection.connect(("127.0.0.1", self.port))
+                try:
+                    for _ in range(count):
+                        connection.sendall(request)
+                except socket.timeout:
+                    pass
+                connection.shutdown(socket.SHUT_WR)
+                time.sleep(0.3)
+                before = cpu_ticks()
+                time.sleep(0.5)
+                self.assertLess(cpu_ticks() - before, os.sysconf("SC_CLK_TCK") / 4, count)
+            finally:
+                connection.close()
 
     def test_21_bytes_after_the_handshake_go_with_the_socket(self):
         data = read_until_closed(self.port, websocket_upgrade(self.KEY, path="/ws?room=2") + b"FRAMES")

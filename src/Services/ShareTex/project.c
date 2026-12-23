@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 
 #include "project.h"
 #include "auth.h"
@@ -131,6 +132,10 @@ void * share_callback(struct AmmServer_DynamicRequest * rqst)
   char collaborator[64]={0};
   _POSTcpy(rqst,"collaborator",collaborator,sizeof(collaborator));
 
+  //Two requests at once could both pass the MAX_COLLABORATORS check below
+  static pthread_mutex_t shareLock = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&shareLock);
+
   struct project * p = findProject(projectID);
   const char * message = "Shared successfully";
 
@@ -157,6 +162,7 @@ void * share_callback(struct AmmServer_DynamicRequest * rqst)
       saveProjectMeta(p);
     }
   }
+  pthread_mutex_unlock(&shareLock);
 
   snprintf(rqst->content,rqst->MAXcontentSize,
            "<html><head><meta http-equiv=\"refresh\" content=\"1; url=dashboard.html\"></head>"

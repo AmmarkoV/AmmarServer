@@ -133,6 +133,7 @@ int dumpPostToDisk(struct website * configuration,unsigned int postID)
 int addPost(struct website * configuration,const char * title , const char * tags , const char * text)
 {
   unsigned int newPostID=configuration->post.currentPosts;
+  if (newPostID>=MAX_POSTS_IN_DB) { fprintf(stderr,"addPost : the blog is full\n"); return 0; } //FIX : this wrote past the end of the array
   snprintf(configuration->post.item[newPostID].title   , MAX_STR , "%s" , title);
   AmmServer_GetDateString(configuration->post.item[newPostID].dateStr, MAX_STR);
   snprintf(configuration->post.item[newPostID].author  , MAX_STR , "authorhere" );

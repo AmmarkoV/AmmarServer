@@ -149,6 +149,11 @@ void * prepare_index_callback(struct AmmServer_DynamicRequest  * rqst)
 
 void * render_vfile(struct AmmServer_DynamicRequest  * rqst, const char * fileRequested)
 {
+  //FIX : the name comes from whoever uploaded the file , a " in it ended the attributes below
+  char safeFileRequested[4096]={0};
+  AmmServer_HTMLEscape(fileRequested,safeFileRequested,sizeof(safeFileRequested));
+  fileRequested=safeFileRequested;
+
   struct AmmServer_MemoryHandler * videoMH = AmmServer_CopyMemoryHandler(vFilePage);
 
   char filenameToAccess[1025];
@@ -219,6 +224,11 @@ void * render_vfile(struct AmmServer_DynamicRequest  * rqst, const char * fileRe
 
 void * render_upload(struct AmmServer_DynamicRequest  * rqst, const char * fileRequested)
 {
+  //FIX : the name comes from whoever uploaded the file , a " in it ended the attributes below
+  char safeFileRequested[4096]={0};
+  AmmServer_HTMLEscape(fileRequested,safeFileRequested,sizeof(safeFileRequested));
+  fileRequested=safeFileRequested;
+
   struct AmmServer_MemoryHandler * videoMH = AmmServer_CopyMemoryHandler(vFilePage);
 
   char filenameToAccess[1025]={0};
@@ -341,6 +351,7 @@ void * processUploadCallback(struct AmmServer_DynamicRequest  * rqst)
 
     //No range check but since everything here is static max_stats_size should be big enough not to segfault with the strcat calls!
     snprintf(finalPath,2048,"%s-%s",storeID,uploadedFilePath);
+    free(storeID);
     return render_upload(rqst,finalPath);
    }
    free(storeID);

@@ -152,6 +152,10 @@ int SendPart(
       int opres=1; // <- This needs to be 1 so that the initial while statement won't fail
       while ( ( bytesToSend>0 ) && ( opres >=0 ) && (!stopFileTransmission) )
       {
+        //FIX : the last block used to be read whole as well , so a range that ended inside a block was sent past its end , and
+        //bytesToSend wrapped around below and the rest of the file followed it
+        if (bytesToSend < malloc_size) { malloc_size=bytesToSend; }
+
         // copy the file into the buffer:
         chunkToSend = fread (buffer,1,malloc_size,pFile);
 
@@ -223,7 +227,7 @@ int SendPart(
       // terminate
       if (buffer!=0)
          { free (buffer); }
-      return 1;
+      return (bytesToSend==0); //FIX : was always 1 , a body cut short must not be followed by another response on the connection
 }
 
 int TransmitFileHeaderToSocket(
@@ -438,49 +442,38 @@ unsigned long SendEmbeddedFile
     char * verified_filename_pending_copy
   )
 {
-  unsigned long dataTransmitted=0;
   AmmServer_Warning("Serving back new embedded file ( %s ) ",verified_filename_pending_copy);
 
-  SendSuccessCodeHeader(
-                       instance,
-                       transaction,
-                       200,
-                       verified_filename_pending_copy,
-                       0,
-                       0
-                     );
+  //FIX : the names were compared to "public_html/_asvres_/.." , so with any other web root no icon was ever found , and the
+  //status line had already gone out by then : the client got a header that never ended. A HEAD also got the image itself.
+  const char * name = strstr(verified_filename_pending_copy,TemplatesInternalURI);
+  if (name==0) { return SendErrorFile(instance,transaction,404); }
+  name+=strlen(TemplatesInternalURI);
 
   unsigned char * what2RespondWith=0;
   unsigned int responseSize=0;
-  if (strcmp(verified_filename_pending_copy,"public_html/" TEMPLATE_INTERNAL_URI "dir.gif")==0)  { what2RespondWith=original_dir_gif;  responseSize=sizeof(original_dir_gif);  } else
-  if (strcmp(verified_filename_pending_copy,"public_html/" TEMPLATE_INTERNAL_URI "doc.gif")==0)  { what2RespondWith=original_doc_gif;  responseSize=sizeof(original_doc_gif);  } else
-  if (strcmp(verified_filename_pending_copy,"public_html/" TEMPLATE_INTERNAL_URI "exe.gif")==0)  { what2RespondWith=original_exe_gif;  responseSize=sizeof(original_exe_gif);  } else
-  if (strcmp(verified_filename_pending_copy,"public_html/" TEMPLATE_INTERNAL_URI "img.gif")==0)  { what2RespondWith=original_img_gif;  responseSize=sizeof(original_img_gif);  } else
-  if (strcmp(verified_filename_pending_copy,"public_html/" TEMPLATE_INTERNAL_URI "vid.gif")==0)  { what2RespondWith=original_vid_gif;  responseSize=sizeof(original_vid_gif);  } else
-  if (strcmp(verified_filename_pending_copy,"public_html/" TEMPLATE_INTERNAL_URI "mus.gif")==0)  { what2RespondWith=original_mus_gif;  responseSize=sizeof(original_mus_gif);  } else
-  if (strcmp(verified_filename_pending_copy,"public_html/" TEMPLATE_INTERNAL_URI "back.gif")==0) { what2RespondWith=original_back_gif; responseSize=sizeof(original_back_gif); } else
-  if (strcmp(verified_filename_pending_copy,"public_html/" TEMPLATE_INTERNAL_URI "up.gif")==0)   { what2RespondWith=original_up_gif;   responseSize=sizeof(original_up_gif);   }
+  if (strcmp(name,"dir.gif")==0)  { what2RespondWith=original_dir_gif;  responseSize=sizeof(original_dir_gif);  } else
+  if (strcmp(name,"doc.gif")==0)  { what2RespondWith=original_doc_gif;  responseSize=sizeof(original_doc_gif);  } else
+  if (strcmp(name,"exe.gif")==0)  { what2RespondWith=original_exe_gif;  responseSize=sizeof(original_exe_gif);  } else
+  if (strcmp(name,"img.gif")==0)  { what2RespondWith=original_img_gif;  responseSize=sizeof(original_img_gif);  } else
+  if (strcmp(name,"vid.gif")==0)  { what2RespondWith=original_vid_gif;  responseSize=sizeof(original_vid_gif);  } else
+  if (strcmp(name,"mus.gif")==0)  { what2RespondWith=original_mus_gif;  responseSize=sizeof(original_mus_gif);  } else
+  if (strcmp(name,"back.gif")==0) { what2RespondWith=original_back_gif; responseSize=sizeof(original_back_gif); } else
+  if (strcmp(name,"up.gif")==0)   { what2RespondWith=original_up_gif;   responseSize=sizeof(original_up_gif);   }
 
-  if (what2RespondWith!=0)
-  {
-   AmmServer_Warning("The size to transmit is ( %u ) ",responseSize);
-   char contentLength[128];
-   snprintf(contentLength,128,"Content-Length: %u\n\n",responseSize);
-   //send(transaction->clientSock,contentLength,strlen(contentLength),MSG_WAITALL|MSG_NOSIGNAL);
-   ASRV_Send(instance, transaction , contentLength, strlen(contentLength), MSG_WAITALL|MSG_NOSIGNAL );
+  if (what2RespondWith==0) { return SendErrorFile(instance,transaction,404); }
 
+  if (!SendSuccessCodeHeader(instance,transaction,200,verified_filename_pending_copy,0,0)) { return 0; }
 
-   //Send E-Tag as soon as we've got it
-   int opres=ASRV_Send( instance, transaction, what2RespondWith, responseSize, MSG_WAITALL|MSG_NOSIGNAL );
-   if (opres<=0) { fprintf(stderr,"Error sending Error Response\n"); return 0; } else
-                 { dataTransmitted+=opres; }
-  } else
-  {
-     //TODO : generic error here..
-  }
+  int headRequest=(transaction->incomingHeader.requestType==HEAD);
+  char lastHeaders[128];
+  snprintf(lastHeaders,128,"Connection: %s\nContent-Length: %u\n\n",(transaction->incomingHeader.keepalive) ? "keep-alive" : "close",responseSize);
+  if (!SendPart(instance,transaction,lastHeaders,strlen(lastHeaders),!headRequest)) { return 0; }
+  if (headRequest) { return 1; }
 
-   return dataTransmitted;
-  return 0;
+  int opres=ASRV_Send( instance, transaction, what2RespondWith, responseSize, MSG_WAITALL|MSG_NOSIGNAL );
+  if (opres<=0) { fprintf(stderr,"Error sending embedded file\n"); return 0; }
+  return (unsigned long) opres;
 }
 
 /*Exact, length-aware If-None-Match comparison.
@@ -879,8 +872,10 @@ unsigned long SendMemoryBlockAsFile
   snprintf(reply_header,MAX_HTTP_REQUEST_HEADER_REPLY,"Content-Length: %u\nConnection: close\r\n\r\n",(unsigned int) mem_block);
   //TODO : Location : path etc
 
-  if (!SendPart(instance,transaction,reply_header,strlen(reply_header),1)) //the body always follows this
+  int headRequest=(transaction->incomingHeader.requestType==HEAD); //FIX : a HEAD used to get the body too
+  if (!SendPart(instance,transaction,reply_header,strlen(reply_header),!headRequest)) //the body follows this , except for a HEAD
       { fprintf(stderr,"Failed sending content length @  SendMemoryBlockAsFile ..!\n");  }
+  if (headRequest) { return 0; }
 
   if (!SendPart(instance,transaction,mem,mem_block,0)) //the last part of this response
       { fprintf(stderr,"Failed sending content body @  SendMemoryBlockAsFile ..!\n");  }

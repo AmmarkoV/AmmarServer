@@ -34,6 +34,8 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 #include <sys/stat.h>
 #include <sys/random.h>
 #include <unistd.h>
+#include <pwd.h>
+#include <grp.h>
 #include <errno.h>
 // --------------------------------------------
 #include "http_tools.h"
@@ -105,8 +107,20 @@ unsigned int ServerThreads_DropRootUID()
             }
       }
 
+   //FIX : setuid alone keeps root's group ( and its supplementary groups ) , so files only the root group may touch stayed
+   //accessible. The groups have to change first , setuid takes away the right to change them.
+   if (geteuid()==0)
+      {
+        struct passwd * user = getpwuid(non_root_uid);
+        gid_t gid = (user!=0) ? user->pw_gid : (gid_t) non_root_uid;
+        int groupsDropped = (user!=0) ? initgroups(user->pw_name,gid) : setgroups(0,0);
+        if ( (groupsDropped!=0) || (setgid(gid)!=0) ) { fprintf(stderr,"Failed to drop the groups of root\n"); }
+      }
+
    fprintf(stderr,"setuid(%d);\n",non_root_uid);
-   return setuid(non_root_uid); // Non Root UID :-P
+   int result = setuid(non_root_uid); // Non Root UID :-P
+   if (result!=0) { fprintf(stderr,"Failed to drop root UID , still running with uid %u\n",getuid()); }
+   return result;
 }
 
 long long FileSizeAmmServ(const char * filename)
@@ -545,7 +559,7 @@ int StripGETRequestQueryAndFragment(char * request, unsigned int maxQueryLength)
 
    while ( (i<length) &&  (request[i]!='?') /*Query start character*/)
     {
-        if (request[i]=='#' /*Fragment start character*/ ) { fragment_pos=i; }
+        if ( (request[i]=='#') /*Fragment start character , the first one counts*/ && (fragment_pos==length) ) { fragment_pos=i; }
         ++i;
     }
 
@@ -583,7 +597,7 @@ int StripHTMLCharacters_Inplace(char * filename,int enable_security)
   if (length<=2) { return 0; }
 
   unsigned int i=0;
-  while (i<length)
+  while (i+offset<length) //FIX : was i<length , which read up to offset bytes past the end of the string
      {
         if ( (filename[i+offset]=='%') && (i+offset<length-2) )
          {
@@ -853,7 +867,7 @@ int stristr(char * str1CAPS,unsigned int str1_length,char * str2CAPS,unsigned in
   while (str1_i<str1_length)
   {
     if (str1CAPS[str1_i]==str2CAPS[str2_i]) { ++str2_i; } else
-                                            { str2_i=0; }
+                                            { str1_i-=str2_i; str2_i=0; } //FIX : retry right after the failed match started , "cclose" contains "close"
 
     if (str2_i==str2_length)  { *pos_found=str1_i; return 1; }
     ++str1_i;
@@ -868,7 +882,7 @@ int stristr2Caps(char * str1,unsigned int str1_length,char * str2CAPS,unsigned i
   while (str1_i<str1_length)
   {
     if (toupper(str1[str1_i])==str2CAPS[str2_i]) { ++str2_i; } else
-                                                 { str2_i=0; }
+                                                 { str1_i-=str2_i; str2_i=0; } //FIX : retry right after the failed match started , "cclose" contains "close"
 
     if (str2_i==str2_length)  { *pos_found=str1_i; return 1; }
     ++str1_i;
@@ -897,7 +911,8 @@ int _GENERIC_cpy(const char * what2copy,unsigned int what2copySize,char * where2
        return 0;
      }
 
-  snprintf(where2copy,maxSizeWhere2Copy,"%s",what2copy);
+  //FIX : bounded by the value's own size , an uploaded file is not NUL terminated and "%s" ran on into the boundary after it
+  snprintf(where2copy,maxSizeWhere2Copy,"%.*s",(int) what2copySize,what2copy);
   return 1;
 }
 

@@ -156,7 +156,9 @@ static int DeferRemainingResponse(struct AmmServer_Instance * instance,struct Ap
   conn->outSent  = 0;
   conn->closeWhenWritten = (closeWhenWritten!=0);
 
-  return ArmApiConnection(instance,conn,EPOLLOUT|EPOLLRDHUP);
+  //FIX : this also asked for EPOLLRDHUP , which stays set once the client has closed its writing side , so one that did that and
+  //then did not read its response kept this thread spinning at 100% CPU. EPOLLERR and EPOLLHUP are reported regardless.
+  return ArmApiConnection(instance,conn,EPOLLOUT);
 }
 
 /**

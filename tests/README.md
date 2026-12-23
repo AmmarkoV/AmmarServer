@@ -79,7 +79,9 @@ tests/
 ├── test_security.py          traversal, symlink escape, malformed/oversized input,
 │                             request smuggling and slow-client resilience
 ├── test_application.py       cookies, sessions, GET/POST fields, API mode (epoll and io_uring)
+├── test_services.py          ShareTex, HabChan, Availability, SuperMarket: private data, uploads, escaping
 ├── test_inputparser.py       InputParser keepcopy ownership and NUL-termination regressions
+├── run_cbmc.sh, run_lean.sh  the proofs in proofs/ ( see proofs/README.md )
 ├── legacy/                   original shell pentest scripts and raw request fixtures
 ├── load/                     manual siege/wget load and DoS trials
 └── unit/                     C unit tests against the core libraries ( formerly src/UnitTests )

@@ -139,6 +139,40 @@ int HTTPHeaderScanForHeaderEndFromEnd(char * request,unsigned int dontSearchBefo
 }
 
 
+/*
+  FIX (request smuggling) : "Content-Length : 5" ( a space before the colon ) , a value folded onto a second line or a
+  field hidden behind a lone CR used to be skipped silently , so the body they announce was parsed as the next request on
+  the connection. RFC 9112 ( 2.2 , 5.1 , 5.2 ) wants all of them answered with a 400. The block starts at the request line
+  and ends with its blank line. Shared by the worker , the epoll fast path and API mode , and never writes.
+*/
+int HTTPHeaderBlockIsWellFormed(const char * header,unsigned int length)
+{
+  unsigned int lineStart=0,lineNumber=0;
+  while (lineStart<length)
+   {
+     const char * line=header+lineStart;
+     const char * lf=(const char *) memchr(line,LF,length-lineStart);
+     if (lf==0) { return 0; }
+
+     unsigned int size=(unsigned int) (lf-line); //without its line break
+     lineStart+=size+1;
+     if ( (size>0) && (line[size-1]==CR) ) { --size; }
+
+     if (size==0) { return ( (lineNumber>0) && (lineStart==length) ); } //The blank line has to be the last one
+     if (memchr(line,CR,size)!=0) { return 0; } //A CR that is not part of a line break
+
+     if (lineNumber>0)
+      {
+        unsigned int i=0;
+        while ( (i<size) && (line[i]!=':') && (line[i]!=' ') && (line[i]!='\t') ) { ++i; }
+        if ( (i==0) || (i==size) || (line[i]!=':') ) { return 0; } //No name , no colon , or whitespace before it
+      }
+     ++lineNumber;
+   }
+  return 0; //No blank line
+}
+
+
 int clearHeader(struct HTTPHeader * hdr)
 {
  //Clear incoming header structure..!

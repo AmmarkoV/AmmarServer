@@ -89,6 +89,33 @@ static char * findDispositionNameParameter(char * configuration,unsigned int con
   return 0;
 }
 
+/*
+  Find where a part's content ends : at the line break before a line that starts with "--" and the boundary.
+  FIX : this used to stop at the bare boundary text anywhere in the content , and to strip every CR/LF at the end of the
+  content instead of only the one line break that belongs to the delimiter , so an uploaded text file lost its last newline.
+  Returns 1=found , 0=there is no delimiter in the payload
+*/
+static int findPartContentSize(const char * payload,unsigned int payloadSize,const char * boundary,unsigned int boundaryLength,unsigned int * contentSize)
+{
+  unsigned int start=0;
+  if (boundaryLength==0) { return 0; }
+  while (start<payloadSize)
+  {
+    const char * found = (const char*) memmem(payload+start,payloadSize-start,boundary,boundaryLength);
+    if (found==0) { return 0; }
+    unsigned int at = (unsigned int) (found-payload);
+    if ( (at>=2) && (payload[at-1]=='-') && (payload[at-2]=='-') && ( (at==2) || (payload[at-3]=='\n') ) )
+    {
+      unsigned int size=at-2;
+      if ( (size>0) && (payload[size-1]=='\n') ) { --size; if ( (size>0) && (payload[size-1]=='\r') ) { --size; } }
+      *contentSize=size;
+      return 1;
+    }
+    start=at+1;
+  }
+  return 0;
+}
+
 int finalizePOSTData(struct HTTPHeader * output)
 {
  fprintf(stderr,"finalizePOSTData POSTItems : %p , %u items\n",output->POSTItem , output->POSTItemNumber);
@@ -189,21 +216,9 @@ int finalizePOSTData(struct HTTPHeader * output)
                                      output->boundary ,
                                      output->boundaryLength);*/
 
-       char * payloadEnd  = (char*) memmem(
-                                           payload,
-                                           payloadSize ,
-                                           output->boundary ,
-                                           output->boundaryLength
-                                          );
-
-       if (payloadEnd!=0)
+       unsigned int rawSize=0;
+       if (findPartContentSize(payload,payloadSize,output->boundary,output->boundaryLength,&rawSize))
        {
-        //output->boundary does not include the mandatory "--" that always precedes a boundary occurrence on
-        //the wire , and the payload also carries a trailing CRLF right before that "--" which is framing , not
-        //data , so both have to be stripped off to get the real file size..!
-        unsigned int rawSize = payloadEnd-payload;
-        if (rawSize>=2) { rawSize-=2; }
-        while ( (rawSize>0) && ( (payload[rawSize-1]==13) || (payload[rawSize-1]==10) ) ) { --rawSize; }
         output->POSTItem[i].valueSize=rawSize;
         //AmmServer_Success("Found boundary in file payload, size of payload is %u ..!",output->POSTItem[i].valueSize);
        } else
@@ -245,21 +260,10 @@ int finalizePOSTData(struct HTTPHeader * output)
                                                                   payload
                                                                  );
 
-       char * payloadEnd = (char*) memmem(
-                                           payload,
-                                           payloadSize ,
-                                           output->boundary ,
-                                           output->boundaryLength
-                                          );
-
-       if (payloadEnd!=0)
+       unsigned int rawSize=0;
+       if (findPartContentSize(payload,payloadSize,output->boundary,output->boundaryLength,&rawSize))
        {
-        //output->boundary does not include the mandatory "--" that always precedes a boundary occurrence on
-        //the wire , and the payload also carries a trailing CRLF right before that "--" which is framing , not
-        //data , so both have to be stripped off . Text fields are safe to also NUL terminate , unlike file data..!
-        unsigned int rawSize = payloadEnd-payload;
-        if (rawSize>=2) { rawSize-=2; }
-        while ( (rawSize>0) && ( (payload[rawSize-1]==13) || (payload[rawSize-1]==10) ) ) { --rawSize; }
+        //Text fields are safe to also NUL terminate , unlike file data..!
         output->POSTItem[i].valueSize=rawSize;
         payload[rawSize]=0;
        } else

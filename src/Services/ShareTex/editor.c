@@ -86,7 +86,7 @@ void * editorPage_callback(struct AmmServer_DynamicRequest * rqst)
     snprintf(pdfFilePath,sizeof(pdfFilePath),"%sprojects/%s/files/main_v%u.pdf",dataRoot,p->id,p->pdfVersion);
     if ( AmmServer_FileExists(pdfFilePath) )
     {
-      snprintf(pdfSrcAttribute,sizeof(pdfSrcAttribute)," src=\"projects/%s/files/main_v%u.pdf\"",p->id,p->pdfVersion);
+      snprintf(pdfSrcAttribute,sizeof(pdfSrcAttribute)," src=\"pdf.html?project=%s&v=%u\"",p->id,p->pdfVersion);
       snprintf(compileLogInitial,sizeof(compileLogInitial),"Showing the last successful compile (v%u). Click Compile to refresh it.",p->pdfVersion);
     }
   }
@@ -306,6 +306,10 @@ void * newFile_callback(struct AmmServer_DynamicRequest * rqst)
       AmmServer_WriteFileFromMemory(filePath,"",0);
     }
     scanProjectFiles(p);
+  } else
+  { //FIX : both values were put in the page as they came , so a form on another site could run a script here
+    projectID[0]=0;
+    relativePath[0]=0;
   }
 
   snprintf(rqst->content,rqst->MAXcontentSize,

@@ -49,8 +49,7 @@ void term_buffer(struct jpeg_compress_struct* cinfo) { return ; }
 /* Canonical libjpeg error-recovery guard , from libjpeg's own example.c : libjpeg's error_exit
  * contract forbids returning ( the default handler would exit() the whole process ) , so the
  * documented way to survive an encode error is to longjmp out to a setjmp placed around the
- * encode. Only the caller-buffer ( memory ) destination of WriteJPEGInternal installs this ;
- * the file path keeps jpeg_std_error / jpeg_stdio_dest untouched.
+ * encode or decode. Every function here that calls libjpeg installs it.
  */
 struct jpegErrorGuard
 {
@@ -64,6 +63,22 @@ static void jpegGuardErrorExit(j_common_ptr cinfo)
   struct jpegErrorGuard * guard = (struct jpegErrorGuard *) cinfo->err;
   (*cinfo->err->output_message)(cinfo); //let the standard handler say what went wrong
   longjmp(guard->jump,1);
+}
+
+
+
+/* Called before jpeg_start_decompress() , which allocates the coefficients of a whole progressive image. libjpeg is
+ * also told to stop ( with an error ) if its own buffers need more than the limit. */
+static int jpegSizeIsAcceptable(j_decompress_ptr cinfo)
+{
+  unsigned long long bytes = (unsigned long long) cinfo->image_width * cinfo->image_height * cinfo->num_components;
+  if (bytes > MAX_DECODED_IMAGE_BYTES)
+  {
+    fprintf(stderr,"Refusing to decode a %ux%u JPEG\n",cinfo->image_width,cinfo->image_height);
+    return 0;
+  }
+  cinfo->mem->max_memory_to_use = MAX_DECODED_IMAGE_BYTES;
+  return 1;
 }
 
 
@@ -139,9 +154,20 @@ int ReadJPEGMem(unsigned char *buffer, unsigned int bufferSize, struct Image *pi
     }
 
     struct jpeg_decompress_struct cinfo = {0};
-    struct jpeg_error_mgr jerr = {0};
+    struct jpegErrorGuard guard = {0};
+    unsigned char * volatile raw_image = NULL; // volatile : read again after a longjmp
+    JSAMPARRAY volatile rows = NULL;
 
-    cinfo.err = jpeg_std_error(&jerr);
+    //FIX : jpeg_std_error() exits the whole process on a corrupt file , return 0 instead
+    cinfo.err = jpeg_std_error(&guard.pub);
+    guard.pub.error_exit = jpegGuardErrorExit;
+    if (setjmp(guard.jump))
+    {
+        jpeg_destroy_decompress(&cinfo);
+        free(rows);
+        free(raw_image);
+        return 0;
+    }
     jpeg_create_decompress(&cinfo);
 
     jpeg_memory_src(&cinfo, buffer, bufferSize);
@@ -156,29 +182,39 @@ int ReadJPEGMem(unsigned char *buffer, unsigned int bufferSize, struct Image *pi
         return 1;
     }
 
+    if (!jpegSizeIsAcceptable(&cinfo))
+    {
+        jpeg_destroy_decompress(&cinfo);
+        return 0;
+    }
     jpeg_start_decompress(&cinfo);
 
-    unsigned long img_size = (unsigned long)cinfo.output_width * cinfo.output_height * cinfo.num_components;
+    unsigned long img_size = (unsigned long)cinfo.output_width * cinfo.output_height * cinfo.output_components;
     pic->image_size  = img_size;
-    pic->channels    = cinfo.out_color_components;
-    pic->bitsperpixel = pic->channels * 8;
+    pic->channels    = cinfo.output_components;
+    pic->bitsperpixel = 8; //Bits per channel , like the other readers
 
-    unsigned char *raw_image = (unsigned char *)malloc(img_size);
-    if (raw_image != NULL)
+    raw_image = (unsigned char *)malloc(img_size);
+    rows      = (JSAMPARRAY)malloc(cinfo.output_height * sizeof(JSAMPROW));
+    if ( (raw_image == NULL) || (rows == NULL) )
+    {
+        fprintf(stderr, "Could not allocate memory for a %ux%u JPEG\n", cinfo.output_width, cinfo.output_height);
+        jpeg_destroy_decompress(&cinfo);
+        free(rows);
+        free(raw_image);
+        return 0;
+    }
     {
         // Build a row-pointer array that points directly into raw_image so
         // libjpeg decodes straight into the destination — no per-row malloc,
         // no per-row memcpy, and no memset of the output buffer.
-        const unsigned long row_stride = (unsigned long)cinfo.output_width * cinfo.num_components;
-        JSAMPARRAY rows = (JSAMPARRAY)malloc(cinfo.output_height * sizeof(JSAMPROW));
-        if (rows != NULL)
+        const unsigned long row_stride = (unsigned long)cinfo.output_width * cinfo.output_components;
         {
             for (JDIMENSION row = 0; row < cinfo.output_height; row++)
                 rows[row] = raw_image + row * row_stride;
-            while (cinfo.output_scanline < cinfo.image_height)
+            while (cinfo.output_scanline < cinfo.output_height)
                 jpeg_read_scanlines(&cinfo, rows + cinfo.output_scanline,
-                                    cinfo.image_height - cinfo.output_scanline);
-            free(rows);
+                                    cinfo.output_height - cinfo.output_scanline);
         }
 
 #if READ_CREATES_A_NEW_PIXEL_BUFFER
@@ -194,8 +230,10 @@ int ReadJPEGMem(unsigned char *buffer, unsigned int bufferSize, struct Image *pi
 #endif
     }
 
+    raw_image = NULL; //Belongs to pic now , the error handler must not free it
     jpeg_finish_decompress(&cinfo);
     jpeg_destroy_decompress(&cinfo);
+    free(rows);
     return 1;
 }
 
@@ -208,7 +246,8 @@ int ReadJPEG(const char *filename,struct Image * pic,char read_only_header)
     //fprintf(stderr,"%s\n",filename);
 	/* these are standard libjpeg structures for reading(decompression) */
 	struct jpeg_decompress_struct cinfo={0};
-	struct jpeg_error_mgr jerr={0};
+	struct jpegErrorGuard guard={0};
+	unsigned char * volatile raw_image=0; /* volatile : read again after a longjmp */
 	/* libjpeg data structure for storing one row, that is, scanline of an image */
 	JSAMPROW row_pointer[1] = {0};
 
@@ -226,10 +265,16 @@ int ReadJPEG(const char *filename,struct Image * pic,char read_only_header)
 		return 0;
 	}
 
-	unsigned long location = 0;
-
-	/* here we set up the standard libjpeg error handler */
-	cinfo.err = jpeg_std_error( &jerr );
+	/* FIX : the standard libjpeg error handler exits the whole process on a corrupt file , return 0 instead */
+	cinfo.err = jpeg_std_error( &guard.pub );
+	guard.pub.error_exit = jpegGuardErrorExit;
+	if ( setjmp(guard.jump) )
+	  {
+        jpeg_destroy_decompress( &cinfo );
+        fclose( infile );
+        free( raw_image );
+        return 0;
+	  }
 	/* setup decompression process and source, then read JPEG header */
 	jpeg_create_decompress( &cinfo );
 	/* this makes the library read from infile */
@@ -255,40 +300,40 @@ int ReadJPEG(const char *filename,struct Image * pic,char read_only_header)
 	printf( "Color components per pixel: %d.\n", cinfo.num_components );
 	printf( "Color space: %d.\n", cinfo.jpeg_color_space );
 	--*/
+	if (!jpegSizeIsAcceptable(&cinfo))
+	  {
+        jpeg_destroy_decompress( &cinfo );
+        fclose( infile );
+	    return 0;
+	  }
+
 	/* Start decompression jpeg here */
 	jpeg_start_decompress( &cinfo );
 
-	/* allocate memory to hold the uncompressed image */
-	unsigned long img_size = cinfo.output_width*cinfo.output_height*cinfo.num_components;
-	pic->image_size = img_size;
-    unsigned char * raw_image = (unsigned char*) malloc( img_size );
+	/* allocate memory to hold the uncompressed image , FIX : this was a 32bit product that wrapped around for a
+	   65500x65500 image , whose rows were then written past the end of a much smaller buffer */
+	unsigned long row_size = (unsigned long) cinfo.output_width*cinfo.output_components;
+	unsigned long img_size = row_size*cinfo.output_height;
+	raw_image = (unsigned char*) malloc( img_size );
+	if ( raw_image==0 )
+	  {
+	    fprintf(stderr,"Could not allocate memory for %s ( %ux%u )\n",filename,cinfo.output_width,cinfo.output_height);
+        jpeg_destroy_decompress( &cinfo );
+        fclose( infile );
+	    return 0;
+	  }
 
-    if (raw_image!=0)
-    {
-     memset(raw_image,0,img_size);
+	pic->image_size=img_size;
+	pic->channels=cinfo.output_components;
+	pic->bitsperpixel=8; //FIX : bits per channel like the other readers , copyImage() multiplied it with the channels again
 
-     float get_channels = (float) cinfo.output_width*cinfo.output_height*cinfo.num_components / cinfo.image_width * cinfo.image_height;
-	 pic->channels=cinfo.out_color_components;
-	 pic->bitsperpixel=pic->channels*8;
-
-     if (get_channels < pic->channels)
-          { fprintf(stderr,"Picture %s has incorrect filesize allocated for its channels ( %u vs %0.2f) ..!\n",filename , pic->channels , get_channels); }
-
-	 /* now actually read the jpeg into the raw buffer */
-	 row_pointer[0] = (unsigned char *)malloc( cinfo.output_width*cinfo.num_components );
-	 if (row_pointer[0]!=0)
-     {
-	  /* read one scan line at a time */
-	  while( cinfo.output_scanline < cinfo.image_height )
-	   {
+	/* read one scan line at a time , straight into the raw buffer */
+	while( cinfo.output_scanline < cinfo.output_height )
+	  {
+		row_pointer[0] = raw_image + row_size*cinfo.output_scanline;
 		jpeg_read_scanlines( &cinfo, row_pointer, 1 );
-		for(int i=0; i<cinfo.image_width*cinfo.num_components; i++)
-          {
-			raw_image[location++] = row_pointer[0][i];
-          }
-	   }
-      free(row_pointer[0]);
-     }
+	  }
+
 	/* wrap up decompression, destroy objects, free pointers and close open files */
 
     #if READ_CREATES_A_NEW_PIXEL_BUFFER
@@ -302,11 +347,10 @@ int ReadJPEG(const char *filename,struct Image * pic,char read_only_header)
     #else
      fprintf(stderr,"please #define READ_CREATES_A_NEW_PIXEL_BUFFER=1\n");
      exit(2);
-	 memcpy(pic->pixels,(unsigned char *) raw_image ,  cinfo.output_width*cinfo.output_height*cinfo.num_components);
+	 memcpy(pic->pixels,(unsigned char *) raw_image , img_size);
 	 free(raw_image);
-	 raw_image=0;
 	#endif
-    }
+	raw_image=0; //Belongs to pic now , the error handler must not free it
 
 	jpeg_finish_decompress( &cinfo );
 	jpeg_destroy_decompress( &cinfo );
@@ -343,37 +387,28 @@ int WriteJPEGInternal(const char *filename,struct Image * pic,char *mem,unsigned
 
 	unsigned char * raw_image = (unsigned char * ) pic->pixels;
 	struct jpeg_compress_struct cinfo ={0}; // memset(&cinfo,0,sizeof(struct jpeg_compress_struct));;
-	struct jpeg_error_mgr jerr={0};         // memset(&jerr,0,sizeof(struct jpeg_error_mgr));;
-    struct jpegErrorGuard memguard={0};     // setjmp error guard , only used by the memory destination branch
+    struct jpegErrorGuard memguard={0};     // setjmp error guard
     struct jpeg_destination_mgr dmgr={0};   // memset(&dmgr,0,sizeof(struct jpeg_destination_mgr));;
     unsigned long initial_mem_size = 0;     //*mem_size; can crash with a zero mem_size because it tries for the value of a zero pointer..
     int memoryDestination = ( (mem!=0) && (mem_size!=0) );
 
-    FILE *outfile =0;
+    FILE * volatile outfile =0; // volatile : read again after a longjmp
 
 	/* this is a pointer to one row of image data */
 	JSAMPROW row_pointer[1]={0};
 
-	if (memoryDestination)
+	//libjpeg's default error handler would exit() the whole process on an encode error ( the caller's buffer
+	//being too small , or a full disk ) , so install the canonical setjmp guard from libjpeg's own example.c
+	//before creating the compressor. FIX : the file destination used to keep the default handler
+	cinfo.err = jpeg_std_error( &memguard.pub );
+	memguard.pub.error_exit = jpegGuardErrorExit;
+	if ( setjmp(memguard.jump) )
 	{
-	  //Memory destination : libjpeg's default error handler would exit() the whole process on an
-	  //encode error ( e.g. the caller's buffer being too small for the image ) , so install the
-	  //canonical setjmp guard from libjpeg's own example.c before creating the compressor. The
-	  //file branch below keeps jpeg_std_error / jpeg_stdio_dest untouched.
-	  cinfo.err = jpeg_std_error( &memguard.pub );
-	  memguard.pub.error_exit = jpegGuardErrorExit;
-	  if ( setjmp(memguard.jump) )
-	  {
-	    //Recoverable libjpeg error ( too-small target buffer is the expected one ) : clean up and fail
-	    jpeg_destroy_compress(&cinfo);
-	    return 0;
-	  }
-	  jpeg_create_compress(&cinfo);
-	} else
-	{
-	  cinfo.err = jpeg_std_error( &jerr );
-	  jpeg_create_compress(&cinfo);
+	  jpeg_destroy_compress(&cinfo);
+	  if (outfile!=0) { fclose(outfile); }
+	  return 0;
 	}
+	jpeg_create_compress(&cinfo);
 
 	/* Setting the parameters of the output file here */
     if (memoryDestination)
@@ -393,6 +428,7 @@ int WriteJPEGInternal(const char *filename,struct Image * pic,char *mem,unsigned
         if ( !outfile )
 	     {
 	    	printf("Error opening output jpeg file %s\n!", filename );
+	    	jpeg_destroy_compress(&cinfo);
 		    return 0;
 	     }
 

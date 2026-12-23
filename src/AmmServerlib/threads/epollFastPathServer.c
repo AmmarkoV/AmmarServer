@@ -36,6 +36,7 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "../version.h"
 #include "../server_configuration.h"
 #include "../cache/file_caching.h"
+#include "../header_analysis/generic_header_tools.h"
 #include "../cache/client_list.h"
 #include "../tools/http_tools.h"
 #include "../tools/time_provider.h"
@@ -175,6 +176,10 @@ static enum FastPathOneRequestResult TryServeOneRequest(struct AmmServer_Instanc
   //whatever followed it ( a request body or the next pipelined request ) , so e.g. a "Range:" in the next request
   //changed how this one was handled. peek is our own local copy , only bytes past the header are hidden.
   peek[header_len]=0;
+
+  //A NUL would hide the headers after it from every strcasestr() below , and a malformed line ( "Content-Length : 5" )
+  //is not found by them either. The worker answers both.
+  if ( (memchr(peek,0,header_len)!=0) || (!HTTPHeaderBlockIsWellFormed(peek,header_len)) ) { return FASTPATH_INELIGIBLE; }
 
   //Conservative disqualifiers - a false positive here just costs an unnecessary fallback , never a wrong response.
   //Every one of these is already handled correctly by SendFile()'s existing pipeline , so we simply don't try to

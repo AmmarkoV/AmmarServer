@@ -92,8 +92,8 @@ int  AmmBusEthernetProtocol::receiveEthernetRequests(ETHER_28J60 * e,
          { 
           port=2+i;
           digitalWrite(port, HIGH);  
-          return 1;
          }
+         return 1; //FIX : this was inside the loop , so only the first valve was switched
        } else
     if (strcmp(params,"?all=on") == 0)
        { 
@@ -101,8 +101,8 @@ int  AmmBusEthernetProtocol::receiveEthernetRequests(ETHER_28J60 * e,
          { 
           port=2+i;
           digitalWrite(port, LOW);  
-          return 1;
          }
+         return 1; //FIX : this was inside the loop , so only the first valve was switched
        } else
     {  
     for (i=0; i<8; i++)

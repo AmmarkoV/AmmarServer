@@ -138,11 +138,11 @@ int growVideoDatabase(struct videoCollection * db,unsigned int entriesToAdd)
 
 int addSingleVideoFile(struct videoCollection * db,const char * title,const char * filename, char * fullFilename)
 {
-  ++db->numberOfLoadedVideos;
   snprintf(db->video[db->numberOfLoadedVideos].filename,MAX_STR,"%s",filename);
   snprintf(db->video[db->numberOfLoadedVideos].title,MAX_STR,"%s",title);
+  ++db->numberOfLoadedVideos;
 
- return db->numberOfLoadedVideos;
+ return db->numberOfLoadedVideos-1;
 }
 
 
@@ -154,8 +154,11 @@ struct videoCollection * updateVideoDatabaseFromFilesystem(const char * director
 
 
     newDB->MAX_numberOfVideos = 24000;
-    newDB->numberOfLoadedVideos=0;
-    newDB->video = (struct videoItem *) malloc(  newDB->MAX_numberOfVideos * sizeof(struct videoItem) );
+    //FIX : videos are numbered from 1 and every user of the list checks videoID<numberOfLoadedVideos , so the count has to
+    //include the empty entry 0. It didn't , so the last video could never be opened ; and entry 0 , which searches and
+    //random picks do read , was never initialized. The numbers in existing links do not change.
+    newDB->numberOfLoadedVideos=1;
+    newDB->video = (struct videoItem *) calloc( newDB->MAX_numberOfVideos , sizeof(struct videoItem) );
     if (newDB->video==0) { fprintf(stderr,"Could not allocate a video item\n"); free(newDB); return 0;}
 
 
@@ -200,7 +203,6 @@ struct videoCollection * updateVideoDatabaseFromFilesystem(const char * director
               if (newDB->numberOfLoadedVideos+1<newDB->MAX_numberOfVideos)
               {
                 //fprintf(stderr,"do 0 %u (%s) ",newDB->numberOfLoadedVideos,dp->d_name);
-                ++newDB->numberOfLoadedVideos;
                 snprintf(newDB->video[newDB->numberOfLoadedVideos].filename,MAX_STR,"%s",dp->d_name);
                 snprintf(newDB->video[newDB->numberOfLoadedVideos].title   ,MAX_STR,"%s",dp->d_name);
 
@@ -259,6 +261,7 @@ struct videoCollection * updateVideoDatabaseFromFilesystem(const char * director
                     free(fullpath);
                     fullpath=0;
                 }
+                ++newDB->numberOfLoadedVideos;
                 //---------------------------------
               }// <- we still have space
             }

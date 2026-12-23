@@ -15,6 +15,14 @@ extern "C" {
 
 int clearHeader(struct HTTPHeader * hdr);
 
+/**
+* @brief Strict check of a complete request header block ( request line , fields and the final blank line )
+* @ingroup HTTPanalysis
+* @param Pointer to the header block , only read
+* @param Length of the header block , including its blank line
+* @retval 1=Every field line is "name:value" ,0=Has a folded line , a line without a colon , whitespace before the colon or a lone CR */
+int HTTPHeaderBlockIsWellFormed(const char * header,unsigned int length);
+
 
 /**
 * @brief Ask if a header is a HEAD request, detected by the first four consecutive bytes being H E A D

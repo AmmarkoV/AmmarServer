@@ -13,6 +13,8 @@ int storeImage(struct imageStorage * is , int id ,const char * data,unsigned int
  //pthread_cond_init(&prespawned_data->condition_var,0);
  //pthread_mutex_lock(&prespawned_data->operation_mutex);
 
+ if ( (data==0) || (dataSize==0) ) { return 0; } //A form without a file , keep the current image
+
  if (is[id].data!=0)
   {
     free(is[id].data);

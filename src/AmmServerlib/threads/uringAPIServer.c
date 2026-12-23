@@ -403,6 +403,13 @@ static void RingRelease(struct UringRing * r)
   r->index = wasIndex;
 }
 
+//FIX : an enter that failed with EBUSY or EAGAIN , or took only some of the submissions , was counted as having taken them all.
+//The kernel takes the oldest first , so from then on the newest ones ( a send , a receive ) were always left waiting in the queue.
+static unsigned int NotTakenYet(struct UringRing * r)
+{
+  return r->sqTailLocal - __atomic_load_n(r->sqHead,__ATOMIC_ACQUIRE);
+}
+
 static int SubmitPending(struct UringRing * r,unsigned int minComplete,struct __kernel_timespec * waitFor)
 {
   __atomic_store_n(r->sqTail,r->sqTailLocal,__ATOMIC_RELEASE);
@@ -426,10 +433,10 @@ static int SubmitPending(struct UringRing * r,unsigned int minComplete,struct __
    }
 
   int res = uring_enter(r->fd,r->toSubmit,minComplete,flags,argPointer,argSize);
-  if (res>=0) { r->toSubmit=0; return 1; }
+  if (res>=0) { r->toSubmit=NotTakenYet(r); return 1; }
 
   //Everything we asked to be woken for is a normal outcome of waiting , not a failure to submit.
-  if ( (errno==ETIME) || (errno==EINTR) || (errno==EBUSY) || (errno==EAGAIN) ) { r->toSubmit=0; return 1; }
+  if ( (errno==ETIME) || (errno==EINTR) || (errno==EBUSY) || (errno==EAGAIN) ) { r->toSubmit=NotTakenYet(r); return 1; }
 
   return 0;
 }
@@ -442,8 +449,8 @@ static int FlushRing(struct UringRing * r)
   __atomic_store_n(r->sqTail,r->sqTailLocal,__ATOMIC_RELEASE);
 
   int res = uring_enter(r->fd,r->toSubmit,0,IORING_ENTER_GETEVENTS,0,0);
-  if (res>=0) { r->toSubmit=0; return 1; }
-  if ( (errno==ETIME) || (errno==EINTR) || (errno==EBUSY) || (errno==EAGAIN) ) { r->toSubmit=0; return 1; }
+  if (res>=0) { r->toSubmit=NotTakenYet(r); return 1; }
+  if ( (errno==ETIME) || (errno==EINTR) || (errno==EBUSY) || (errno==EAGAIN) ) { r->toSubmit=NotTakenYet(r); return 1; }
 
   return 0;
 }

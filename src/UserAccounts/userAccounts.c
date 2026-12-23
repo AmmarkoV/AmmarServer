@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <pthread.h>
 
 #define PASSWORD_HASH_ITERATIONS 10000
 #define PASSWORD_SALT_BYTES 16
@@ -198,6 +199,10 @@ struct UserAccountDatabase * uadb_initializeUserAccountDatabase(const char * fil
 
      return uadb;
     }
+
+ //FIX : only a missing file is a first run. One that exists but could not be opened ( permissions , out of file descriptors )
+ //was also taken as an empty database , and the next save replaced every account in it.
+ if (errno!=ENOENT) { fprintf(stderr,"Cannot open user database %s ( %s ) , not loading it\n",filename,strerror(errno)); return 0; }
 
  //No database file yet ( first run ) , start with an empty , writable one instead of failing outright..!
  struct UserAccountDatabase * uadb = (struct UserAccountDatabase *) calloc(1,sizeof(struct UserAccountDatabase));
@@ -415,7 +420,7 @@ char * uadb_getBackRandomFileDigits(unsigned int numberOfDigits)
 
 
 
-int uadb_addUser(
+static int uadb_addUserUnlocked(
                    struct UserAccountDatabase *  uadb,
                    const char * username,
                    const char * password,
@@ -442,8 +447,11 @@ int uadb_addUser(
  if (uadb->userListSize>=uadb->userListMaxSize)
  {
    unsigned int newMaxSize=uadb->userListMaxSize+100;
-   struct RegisteredUser * grown=(struct RegisteredUser*) realloc(uadb->userList,sizeof(struct RegisteredUser)*newMaxSize);
+   //FIX : realloc() freed the old list while other threads were still looking for a user in it ( and while authentication
+   //tokens pointed in it ). It is now left as it is , that is a few KB for every 100 accounts created.
+   struct RegisteredUser * grown=(struct RegisteredUser*) calloc(newMaxSize,sizeof(struct RegisteredUser));
    if (grown==0) { return 0; }
+   memcpy(grown,uadb->userList,sizeof(struct RegisteredUser)*uadb->userListSize);
    uadb->userList=grown;
    uadb->userListMaxSize=newMaxSize;
  }
@@ -477,7 +485,7 @@ int uadb_addUser(
 }
 
 
-int uadb_setPassword(
+static int uadb_setPasswordUnlocked(
                      struct UserAccountDatabase *  uadb,
                      const char * username,
                      const char * password
@@ -521,4 +529,34 @@ int uadb_setPassword(
    }
  }
  return 0;
+}
+
+
+//FIX : two sign ups at once could take the same place in the list , or write the same temporary file
+static pthread_mutex_t accountChangeLock = PTHREAD_MUTEX_INITIALIZER;
+
+int uadb_addUser(
+                   struct UserAccountDatabase *  uadb,
+                   const char * username,
+                   const char * password,
+                   const char * ip,
+                   const char * browserFingerprint
+                 )
+{
+ pthread_mutex_lock(&accountChangeLock);
+ int result=uadb_addUserUnlocked(uadb,username,password,ip,browserFingerprint);
+ pthread_mutex_unlock(&accountChangeLock);
+ return result;
+}
+
+int uadb_setPassword(
+                     struct UserAccountDatabase *  uadb,
+                     const char * username,
+                     const char * password
+                    )
+{
+ pthread_mutex_lock(&accountChangeLock);
+ int result=uadb_setPasswordUnlocked(uadb,username,password);
+ pthread_mutex_unlock(&accountChangeLock);
+ return result;
 }

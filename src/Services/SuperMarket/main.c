@@ -143,6 +143,8 @@ void * go_callback(struct AmmServer_DynamicRequest * rqst)
 void init_dynamic_content()
 {
   ensureStorageDirectories();
+  //FIX : the photos are outside the web root , so without this the server refused to send any of them
+  if (!AmmServer_AddTrustedStreamDirectory(photosDirectory())) { AmmServer_Warning("The photos in %s will not be shown\n",photosDirectory()); }
 
   AmmServer_SetIntSettingValue(default_server,AMMSET_MAX_POST_TRANSACTION_SIZE,MAX_UPLOAD_TRANSACTION_SIZE);
 

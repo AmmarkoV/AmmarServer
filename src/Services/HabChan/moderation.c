@@ -10,6 +10,20 @@
 
 #include "../../AmmServerlib/AmmServerlib.h"
 
+//FIX : only the full image was deleted , its thumbnail stayed available
+static void deletePostImage(const char * boardName , const char * threadName , const char * cachedName)
+{
+  char imagePath[MAX_FILE_PATH*2]={0};
+  snprintf(imagePath,sizeof(imagePath),"%sboard/%s/%s/%s",dataRoot,boardName,threadName,cachedName);
+  unlink(imagePath);
+
+  char thumbName[MAX_STRING_SIZE+8]={0};
+  deriveThumbnailName(cachedName,thumbName,sizeof(thumbName));
+  snprintf(imagePath,sizeof(imagePath),"%sboard/%s/%s/%s",dataRoot,boardName,threadName,thumbName);
+  unlink(imagePath);
+}
+
+
 int deleteReply(const char * boardName , struct thread * t , unsigned int postIndex , const char * password)
 {
   if ( (boardName==0) || (t==0) || (password==0) ) { return 0; }
@@ -21,9 +35,7 @@ int deleteReply(const char * boardName , struct thread * t , unsigned int postIn
 
   if ( p->hasFile && (strlen(p->fileCachedName)>0) )
   {
-    char imagePath[MAX_FILE_PATH*2]={0};
-    snprintf(imagePath,sizeof(imagePath),"%sboard/%s/%s/%s",dataRoot,boardName,t->name,p->fileCachedName);
-    unlink(imagePath);
+    deletePostImage(boardName,t->name,p->fileCachedName);
     if (t->numberOfImages>0) { --t->numberOfImages; }
   }
 
@@ -55,13 +67,13 @@ int deleteThread(const char * boardName , struct thread * t , const char * passw
   if (t->deleted) { return 0; }
   if ( (strlen(t->password)==0) || (strcmp(t->password,password)!=0) ) { return 0; }
 
-  //Best effort only : remove the OP's own image , the rest of the thread's files are simply left ( orphaned )
-  //on disk since deleting them all would need recursing the directory , which is more risk than this is worth.
-  if ( (t->numberOfReplies>0) && (t->replies[0].hasFile) && (strlen(t->replies[0].fileCachedName)>0) )
+  //FIX : only the first picture was deleted , the ones of the replies could still be downloaded. The headers and
+  //texts stay on disk , nothing serves them once the thread is marked as deleted
+  unsigned int i;
+  for (i=0; i<t->numberOfReplies; i++)
   {
-    char imagePath[MAX_FILE_PATH*2]={0};
-    snprintf(imagePath,sizeof(imagePath),"%sboard/%s/%s/%s",dataRoot,boardName,t->name,t->replies[0].fileCachedName);
-    unlink(imagePath);
+    if ( (t->replies[i].hasFile) && (strlen(t->replies[i].fileCachedName)>0) )
+       { deletePostImage(boardName,t->name,t->replies[i].fileCachedName); }
   }
 
   t->deleted=1;
@@ -90,7 +102,7 @@ void * processDeletePost(struct AmmServer_DynamicRequest * rqst)
   unsigned long boardIndex=0;
   unsigned long encoded=0;
   if ( hashMap_GetULongPayload(boardHashMap,boardName,&boardIndex) &&
-       hashMap_GetULongPayload(threadHashMap,threadName,&encoded) &&
+       findThreadInHashMap(boardName,threadName,&encoded) &&
        ( (encoded / MAX_THREADS_PER_BOARD) == boardIndex ) )
   {
     struct thread * t = &ourSite.boards[boardIndex].threads[encoded % MAX_THREADS_PER_BOARD];

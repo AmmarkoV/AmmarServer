@@ -1,6 +1,6 @@
 /* Minimal AmmarServer application used only by the test suite ( tests/test_application.py ).
  *
- *   testservice <ammarserver arguments>          dynamic pages : /cookie.html , /session.html , /echo.html , /typed ,
+ *   testservice <ammarserver arguments>          dynamic pages : /cookie.html , /session.html , /echo.html , /size.html , /typed ,
  *                                                /virtual/folder/echo ( a folder that does not exist on disk )
  *   testservice -api <rings> -p PORT -bind IP    API mode ( rings=0 : epoll layer , >0 : io_uring ) ; on the epoll
  *                                                layer GET /ws upgrades to a WebSocket that answers one text message
@@ -19,16 +19,17 @@ static struct AmmServer_Instance * server=0;
 static struct AmmServer_RH_Context cookiePage={0};
 static struct AmmServer_RH_Context sessionPage={0};
 static struct AmmServer_RH_Context echoPage={0};
+static struct AmmServer_RH_Context sizePage={0};
 static struct AmmServer_RH_Context typedPage={0};
 static struct AmmServer_RH_Context nestedPage={0};
 
-//Echoes the "flavor" cookie back and , when asked with ?set=value , sets it
+//Echoes the "flavor" cookie back and , when asked with ?set=value ( or a POST field "set" ) , sets it
 static void * cookie_callback(struct AmmServer_DynamicRequest * rqst)
 {
   char flavor[128]={0};
   char wanted[128]={0};
   if (!_COOKIEcpy(rqst,"flavor",flavor,sizeof(flavor))) { snprintf(flavor,sizeof(flavor),"none"); }
-  if (_GETcpy(rqst,"set",wanted,sizeof(wanted))) { AmmServer_SetCookie(rqst,"flavor",wanted,3600,1); }
+  if ( (_GETcpy(rqst,"set",wanted,sizeof(wanted))) || (_POSTcpy(rqst,"set",wanted,sizeof(wanted))) ) { AmmServer_SetCookie(rqst,"flavor",wanted,3600,1); }
   snprintf(rqst->content,rqst->MAXcontentSize,"flavor=%s",flavor);
   rqst->contentSize=strlen(rqst->content);
   return 0;
@@ -54,6 +55,18 @@ static void * echo_callback(struct AmmServer_DynamicRequest * rqst)
   _GETcpy(rqst,"a",a,sizeof(a));
   _POSTcpy(rqst,"b",b,sizeof(b));
   snprintf(rqst->content,rqst->MAXcontentSize,"a=[%s] b=[%s]",a,b);
+  rqst->contentSize=strlen(rqst->content);
+  return 0;
+}
+
+//The POST field ( or file ) "b" as <size>:[<content>]
+static void * size_callback(struct AmmServer_DynamicRequest * rqst)
+{
+  char b[256]={0};
+  unsigned int size=0;
+  _FILES(rqst,"b",VALUE,&size);
+  _POSTcpy(rqst,"b",b,sizeof(b));
+  snprintf(rqst->content,rqst->MAXcontentSize,"%u:[%s]",size,b);
   rqst->contentSize=strlen(rqst->content);
   return 0;
 }
@@ -161,6 +174,7 @@ int main(int argc,char *argv[])
      AmmServer_AddResourceHandler(server,&sessionPage,"/session.html",4096,0,&session_callback,DIFFERENT_PAGE_FOR_EACH_CLIENT);
      sessionPage.requestContext.useSessionLifecycle=1;
      AmmServer_AddResourceHandler(server,&echoPage,"/echo.html",4096,0,&echo_callback,DIFFERENT_PAGE_FOR_EACH_CLIENT);
+     AmmServer_AddResourceHandler(server,&sizePage,"/size.html",4096,0,&size_callback,DIFFERENT_PAGE_FOR_EACH_CLIENT);
      AmmServer_AddResourceHandler(server,&typedPage,"/typed",4096,0,&typed_callback,DIFFERENT_PAGE_FOR_EACH_CLIENT);
      if (!AmmServer_SetResourceHandlerContentType(server,&typedPage,"application/json")) { return 1; }
      AmmServer_AddResourceHandler(server,&nestedPage,"/virtual/folder/echo",4096,0,&echo_callback,DIFFERENT_PAGE_FOR_EACH_CLIENT);
@@ -173,6 +187,7 @@ int main(int argc,char *argv[])
   AmmServer_RemoveResourceHandler(server,&cookiePage,1);
   AmmServer_RemoveResourceHandler(server,&sessionPage,1);
   AmmServer_RemoveResourceHandler(server,&echoPage,1);
+  AmmServer_RemoveResourceHandler(server,&sizePage,1);
   AmmServer_RemoveResourceHandler(server,&typedPage,1);
   AmmServer_RemoveResourceHandler(server,&nestedPage,1);
   AmmServer_Stop(server);

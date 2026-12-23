@@ -135,7 +135,7 @@ int SQL_appendpost(struct SQLiteSession * sqlserver , const char * title , char 
 
 int main(int argc, char *argv[])
 {
-    if (argc<3)
+    if (argc<4) //FIX : argv[3] is used below
     {
         fprintf(stderr,"Usage : myblogTool filename \"Title\" \"Author\" ");
         return 0;

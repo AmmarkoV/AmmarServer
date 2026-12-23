@@ -979,6 +979,12 @@ int AmmServer_SetCookie(struct AmmServer_DynamicRequest * rqst,const char * name
 {
   if ( (rqst==0) || (name==0) || (value==0) ) { return 0; }
 
+  //FIX : a value that came from the client ( e.g. a POST field ) could carry a line break and add headers of its own , or
+  //a whole second response
+  const char * c;
+  for (c=name;  *c!=0; c++) { if ( ((unsigned char) *c<0x20) || (*c==0x7F) ) { return 0; } }
+  for (c=value; *c!=0; c++) { if ( ((unsigned char) *c<0x20) || (*c==0x7F) ) { return 0; } }
+
   char newLine[256]={0};
   int written = snprintf(newLine,sizeof(newLine),"Set-Cookie: %s=%s; Path=/;",name,value);
   if ( (written<0) || ((unsigned int)written>=sizeof(newLine)) ) { return 0; } //Wouldn't fit - refuse rather than truncate a cookie value
@@ -1217,7 +1223,8 @@ int AmmServer_ExecuteCommandLineAndRetreiveAllResults(const char *  command , ch
        }
 
 
-  size_t contentSize = fread(what2GetBack, 1 , what2GetBackMaxSize, f);
+  size_t contentSize = fread(what2GetBack, 1 , what2GetBackMaxSize-1, f); //FIX : keep the last byte , output that filled the buffer was left without a null terminator
+  what2GetBack[contentSize]=0;
   AmmServer_Warning("%s responded with %u bytes of output",command,contentSize);
   *what2GetBackSize = contentSize;
   //AmmServer_Warning(" got %s ",what2GetBack);
@@ -1243,7 +1250,8 @@ int AmmServer_ExecuteCommandLineAndRetreiveAllResultsTimed(const char *  command
        }
   usleep(waitTime);
 
-  size_t contentSize = fread(what2GetBack, 1 , what2GetBackMaxSize, f);
+  size_t contentSize = fread(what2GetBack, 1 , what2GetBackMaxSize-1, f); //FIX : keep the last byte , output that filled the buffer was left without a null terminator
+  what2GetBack[contentSize]=0;
   AmmServer_Warning("%s responded with %u bytes of output",command,contentSize);
   *what2GetBackSize = contentSize;
   //AmmServer_Warning(" got %s ",what2GetBack);
@@ -1360,7 +1368,7 @@ struct AmmServer_MemoryHandler * AmmServer_AllocateMemoryHandler(unsigned int in
     } else
     {
      AmmServer_Error("Could not allocate the buffer of the allocated memory handler\n");
-     safeFree(mh,allocationSize);
+     safeFree(mh,sizeof(struct AmmServer_MemoryHandler)); //FIX : this cleared as many bytes as the buffer that could not be allocated
     }
  } else
  { AmmServer_Error("Could not allocate a memory handler of %u bytes length\n",initialBufferLength); }
@@ -1409,6 +1417,7 @@ struct AmmServer_MemoryHandler * AmmServer_CopyMemoryHandler(struct AmmServer_Me
        else
       {
         mh->content = (char *) malloc(sizeof(char) * (inpt->contentSize+1) );
+        if (mh->content==0) { AmmServer_Error("AmmServer_CopyMemoryHandler could not allocate memory to hold copy..");  free(mh); return 0; }
         memcpy(mh->content,inpt->content,inpt->contentSize);
         mh->content[inpt->contentSize]=0; //Null Terminate it..
       }

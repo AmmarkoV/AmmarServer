@@ -283,6 +283,83 @@ class TestChunkedAndExpect(ServerTestCase):
         self.assert_echo(response, "partlength")
 
 
+class TestStrictHeaderSyntax(ServerTestCase):
+    """Header lines another HTTP parser could read differently must be refused,
+    otherwise a body is taken for the next request (request smuggling)."""
+
+    SMUGGLED = b"GET /text.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+
+    def assert_refused(self, first_request):
+        connection = self.connect()
+        try:
+            connection.send(first_request)
+            time.sleep(0.2)  # its body arrives separately, as from a proxy
+            try:
+                connection.send(self.SMUGGLED)
+            except OSError:
+                pass
+            response = connection.read_response()
+            self.assertEqual(response.status, 400, first_request)
+            self.assertNotIn(b"plain text fixture", response.body)
+        finally:
+            connection.close()
+
+    def test_01_malformed_field_lines(self):
+        for method, target in (("GET", "/range.bin"), ("POST", "/formtest.html")):
+            for line in (
+                b"Content-Length : 40",
+                b"Content-Length\t: 40",
+                b"Transfer-Encoding : chunked",
+                b"X-Test: a\r\n Content-Length: 40",
+                b"X-Test: a\rContent-Length: 40",
+                b"no colon in this line",
+                b": empty name",
+            ):
+                with self.subTest(method=method, line=line):
+                    self.assert_refused(("%s %s HTTP/1.1\r\nHost: x\r\n" % (method, target)).encode() + line + b"\r\n\r\n")
+
+    def test_02_chunk_size_followed_by_garbage(self):
+        for size in (b"0x5", b"5zz", b"5_"):
+            with self.subTest(size=size):
+                self.assert_refused(
+                    b"POST /formtest.html HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" + size + b"\r\n\r\n"
+                )
+
+    def test_05_one_chunk_per_packet(self):
+        # The end of a packet between two chunks used to be a malformed chunk size
+        body = multipart_body()
+        connection = self.connect()
+        try:
+            connection.send(make_request("POST", "/formtest.html", [
+                ("Content-Type", "multipart/form-data; boundary=%s" % MULTIPART_BOUNDARY),
+                ("Transfer-Encoding", "chunked")], port=self.port))
+            for start in range(0, len(body), 40):
+                time.sleep(0.05)
+                connection.send(chunk_encode(body[start:start + 40]).replace(b"0\r\n\r\n", b""))
+            time.sleep(0.05)
+            connection.send(b"0\r\n\r\n")
+            self.assertEqual(connection.read_response().status, 200)
+        finally:
+            connection.close()
+
+    def test_03_nul_does_not_hide_a_body_from_the_fast_path(self):
+        self.assertEqual(self.request("GET", "/range.bin").status, 200)  # now cached
+        connection = self.connect()
+        try:
+            connection.send(b"GET /range.bin HTTP/1.1\r\nHost: x\r\nX-Test: \0\r\nContent-Length: %d\r\n\r\n" % len(self.SMUGGLED))
+            connection.read_response()
+            time.sleep(0.2)
+            with self.assertRaises(OSError):
+                connection.send(self.SMUGGLED)
+                connection.read_response()
+        finally:
+            connection.close()
+
+    def test_04_unusual_but_valid_lines(self):
+        response = self.request("GET", "/range.bin", [("X-Empty", ""), ("X-Colons", "a:b : c")])
+        self.assertEqual(response.status, 200)
+
+
 class TestExpectAndSizeLimits(ServerTestCase):
     server_config = {"Caching": "On", "EnablePost": "On", "MaxPostTransactionSize": 512}
 

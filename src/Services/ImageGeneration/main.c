@@ -55,7 +55,6 @@ struct AmmServer_MemoryHandler * indexPage=0;
 struct AmmServer_MemoryHandler * loadingGif=0;
 struct AmmServer_MemoryHandler * loadingImage=0;
 struct AmmServer_MemoryHandler * logoImage=0;
-struct AmmServer_MemoryHandler * imageFile[MAX_IMAGES_CONCURRENTLY]={0};
 //------------------------------------------------
 
 const unsigned long maximumDiskUsageAllowed=3.5 /*GB*/ *1024 *1024 *1024;
@@ -230,6 +229,7 @@ void * processUploadCallback(struct AmmServer_DynamicRequest  * rqst)
 
     //No range check but since everything here is static max_stats_size should be big enough not to segfault with the strcat calls!
     snprintf(finalPath,4095,"%s-%s",storeID,uploadedFilePath);
+    free(storeID);
     return prepare_index_content_callback(rqst);
    }
    free(storeID);
@@ -305,14 +305,16 @@ void * prepare_image_content_callback(struct AmmServer_DynamicRequest  * rqst)
         int imageChannel = _GETuint(rqst,"i");
         if ( (imageChannel>=0) && (imageChannel<MAX_IMAGES_CONCURRENTLY) )
         {
-         AmmServer_FreeMemoryHandler(&imageFile[imageChannel]);
          char filename[512]={0};
          snprintf(filename,512,"%s/%05u.png",IMAGE_DIRECTORY,imageChannel);
          fprintf(stderr,"Image Access : %s \n",filename);
-         imageFile[imageChannel] = AmmServer_ReadFileToMemoryHandler(filename);
-         if (imageFile[imageChannel]!=0)
+         //FIX : the file used to be kept in a global shared by all threads , so two clients asking for the same image at
+         //the same time freed it while the other one was still copying it
+         struct AmmServer_MemoryHandler * imageFile = AmmServer_ReadFileToMemoryHandler(filename);
+         if (imageFile!=0)
          {
-           AmmServer_DynamicRequestReturnMemoryHandler(rqst,imageFile[imageChannel]);
+           AmmServer_DynamicRequestReturnMemoryHandler(rqst,imageFile);
+           AmmServer_FreeMemoryHandler(&imageFile);
          } else
          {
            AmmServer_DynamicRequestReturnMemoryHandler(rqst,loadingImage);
@@ -433,13 +435,6 @@ void init_dynamic_content()
     }
     //--------------------------------------------------------------------------------------------------------------------------------------------
 
-    char filename[512]={0};
-    for (int i=0; i<MAX_IMAGES_CONCURRENTLY; i++)
-    {
-        snprintf(filename,512,"src/Services/ImageGeneration/%u.png",i);
-        imageFile[i] = AmmServer_ReadFileToMemoryHandler(filename);
-    }
-
     //Always be served fresh
     AmmServer_DoNOTCacheResource(default_server,"image.png");
 }
@@ -460,10 +455,6 @@ void close_dynamic_content()
     AmmServer_FreeMemoryHandler(&loadingImage);
     AmmServer_FreeMemoryHandler(&loadingGif);
     AmmServer_FreeMemoryHandler(&logoImage);
-    for (int i=0; i<MAX_IMAGES_CONCURRENTLY; i++)
-    {
-     AmmServer_FreeMemoryHandler(&imageFile[i]);
-    }
     //--------------------------------------------------------------------------------------------------------------------------------------------
 }
 /*! Dynamic content code ..! END ------------------------*/

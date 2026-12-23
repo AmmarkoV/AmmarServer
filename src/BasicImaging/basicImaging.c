@@ -60,7 +60,7 @@ static int parseEXIFTIFFOrientation(const unsigned char * tiff,unsigned long siz
   unsigned long pos = ifd0Offset+2;
   for (unsigned long i=0; i<entryCount; i++)
   {
-    if (pos > size-12) { return 0; } //truncated entry
+    if ( (size<12) || (pos > size-12) ) { return 0; } //truncated entry , FIX : size-12 wrapped around for a block of 8 to 11 bytes
     unsigned int tag   = exifGet16(tiff+pos,littleEndian);
     unsigned int type  = exifGet16(tiff+pos+2,littleEndian);
     unsigned long count = exifGet32(tiff+pos+4,littleEndian);
@@ -193,6 +193,16 @@ struct Image * BasicImaging_Load(const char * filename)
     //Never hand back a half-populated image
     destroyImage(img);
     return 0;
+  }
+
+  //8 bits per channel throughout this library : keep the high byte ( the first one , in PNG and PNM files ) of
+  //16 bit pictures. FIX : their buffer used to be read as if it was an 8 bit one
+  if ( (img!=0) && (img->bitsperpixel==16) )
+  {
+    size_t samples = (size_t) img->width * img->height * img->channels;
+    for (size_t i=0; i<samples; i++) { img->pixels[i] = img->pixels[i*2]; }
+    img->bitsperpixel = 8;
+    img->image_size = (unsigned int) samples;
   }
 
   //Auto-orient per the EXIF Orientation tag ( JPEGs only ; other formats have no EXIF and the
