@@ -36,7 +36,7 @@ enum HTTPChunkedScanResult HTTPChunkedBodyScan(
 * @param body Start of the chunked framing ( first chunk-size line ) , the same on every call
 * @param bodyLength Bytes currently buffered
 * @param maxDecodedSize Largest decoded body we are willing to accept
-* @param resumeOffset Input/Output , start with 0 and keep the value between calls
+* @param resumeOffset Input/Output , start with 0 and keep the value between calls. Once the body is complete it is the length of its framing
 * @param resumeDecoded Input/Output , start with 0 and keep the value between calls
 * @param decodedSize Output , decoded payload size , only set when the body is complete
 * @retval See enum HTTPChunkedScanResult */

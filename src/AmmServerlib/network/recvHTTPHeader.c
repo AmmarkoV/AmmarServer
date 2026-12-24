@@ -26,6 +26,7 @@
 // --------------------------------------------
 #include "file_server.h"
 #include "../tools/logs.h"
+#include "../tools/time_provider.h"
 
 
 #define EXTRA_SPACE 32
@@ -149,6 +150,84 @@ static int RequestTakesTooLong(const struct HTTPHeader * output,unsigned long st
   return (GetTickCountAmmServ()-startedMS > allowedMS);
 }
 
+/*recv() for the request loop : what arrived together with the previous request comes before what is still in the socket*/
+static int ReceiveRequestBytes(struct AmmServer_Instance * instance,struct HTTPTransaction * transaction,char * buffer,unsigned int length)
+{
+  if (transaction->receivedAhead!=0)
+   {
+     unsigned int available=transaction->receivedAheadSize-transaction->receivedAheadOffset;
+     if (available==0)
+      { //Used up , a connection that now goes idle should not hold on to it
+        forgetBytesReceivedAhead(transaction);
+      } else
+     if (length>0)
+      {
+        if (available>length) { available=length; }
+        memcpy(buffer,transaction->receivedAhead+transaction->receivedAheadOffset,available);
+        transaction->receivedAheadOffset+=available;
+        return (int) available;
+      }
+   }
+
+  ++instance->statistics.recvOperationsStarted;
+  int opres=ASRV_Recv(instance,transaction,buffer,length,0);
+  ++instance->statistics.recvOperationsFinished;
+  if (opres>0) { instance->statistics.totalDownloadKB+=(unsigned long) opres/1024; }
+  return opres;
+}
+
+/*
+  FIX (pipelined requests) : A client may send its next requests without waiting for the answer to the first. They arrive in
+  the same recv() , and everything after the first request used to be thrown away with its buffer , so only the first one was
+  ever answered. Behind a POST they were also handed to the page as part of its body.
+  Cuts the buffer at the end of the complete request in it and keeps the rest for the next one.
+*/
+static void KeepBytesOfNextRequest(struct HTTPTransaction * transaction)
+{
+  struct HTTPHeader * request=&transaction->incomingHeader;
+  unsigned int requestLength=HTTPRequestLength(request);
+  if (request->headerRAWSize<=requestLength) { return; }
+
+  char * extra=request->headerRAW+requestLength;
+  unsigned int extraSize=request->headerRAWSize-requestLength;
+
+  if (request->keepalive) //Otherwise this is the last request we answer. Also what stops the unread body of a GET from becoming a request
+   {
+     if ( (transaction->receivedAhead!=0) && (transaction->receivedAheadOffset>=extraSize) )
+      { //They came from there , put them back
+        transaction->receivedAheadOffset-=extraSize;
+        memcpy(transaction->receivedAhead+transaction->receivedAheadOffset,extra,extraSize);
+      } else
+      {
+        unsigned int unusedSize=transaction->receivedAheadSize-transaction->receivedAheadOffset;
+        char * joined=(char *) malloc((size_t) extraSize+unusedSize);
+        if (joined==0)
+         {
+           errorID(ASV_ERROR_COULD_NOT_ALLOCATE_MEMORY);
+           request->keepalive=0; //We lost the start of the next request , so this has to be the last one
+         } else
+         {
+           memcpy(joined,extra,extraSize);
+           if (unusedSize>0) { memcpy(joined+extraSize,transaction->receivedAhead+transaction->receivedAheadOffset,unusedSize); }
+           forgetBytesReceivedAhead(transaction);
+           transaction->receivedAhead=joined;
+           transaction->receivedAheadSize=extraSize+unusedSize;
+         }
+      }
+   }
+
+  memset(extra,0,extraSize); //Also null terminates the request
+  request->headerRAWSize=requestLength;
+}
+
+void forgetBytesReceivedAhead(struct HTTPTransaction * transaction)
+{
+  if (transaction->receivedAhead!=0) { safeFree(transaction->receivedAhead,transaction->receivedAheadSize); }
+  transaction->receivedAhead=0;
+  transaction->receivedAheadOffset=0;
+  transaction->receivedAheadSize=0;
+}
+
 int receiveAndParseIncomingHTTPRequest(struct AmmServer_Instance * instance,struct HTTPTransaction * transaction)
 {
  //Clear incoming header structure..!
@@ -157,6 +236,7 @@ int receiveAndParseIncomingHTTPRequest(struct AmmServer_Instance * instance,stru
 
  unsigned int successulHTTPTransaction=1 , doneReceiving=0;
  int chunkedBodyDecoded=0;
+ int emptyLineSkipped=0;
  int opres=0;
  unsigned long requestStartedMS=0; //When the first bytes arrived , the wait for them on a keep-alive connection does not count
 
@@ -177,17 +257,14 @@ int receiveAndParseIncomingHTTPRequest(struct AmmServer_Instance * instance,stru
         (instance->server_running)
        )
  {
-  ++instance->statistics.recvOperationsStarted;
-   opres=ASRV_Recv(
-                   instance ,
-                   transaction,
-                   &transaction->incomingHeader.headerRAW[transaction->incomingHeader.headerRAWSize],
-                   (unsigned int) transaction->incomingHeader.MAXheaderRAWSize - transaction->incomingHeader.headerRAWSize ,
-                   0
-                  );
+   opres=ReceiveRequestBytes(
+                             instance ,
+                             transaction,
+                             &transaction->incomingHeader.headerRAW[transaction->incomingHeader.headerRAWSize],
+                             (unsigned int) transaction->incomingHeader.MAXheaderRAWSize - transaction->incomingHeader.headerRAWSize
+                            );
    // More input => Null Terminate , we have allocated extra space so this is always ok..!
    if (opres>0) { transaction->incomingHeader.headerRAW[transaction->incomingHeader.headerRAWSize + opres]=0; }
-  ++instance->statistics.recvOperationsFinished;
 
   //Nothing of a new request arrived and the connection ended ( closed , reset , or over TLS without close_notify ) ,
   //that is just a client dropping its idle keep-alive connection , every browser does it , not a bad request to answer with a 400
@@ -220,12 +297,30 @@ int receiveAndParseIncomingHTTPRequest(struct AmmServer_Instance * instance,stru
   else
   //Received new data
    {
-      //Count incoming data
-      if (opres>0)
-       { instance->statistics.totalDownloadKB+=(unsigned long) opres/1024; }
       if (transaction->incomingHeader.headerRAWSize==0) { requestStartedMS=GetTickCountAmmServ(); }
       transaction->incomingHeader.headerRAWSize+=opres;
       //fprintf(stderr,"Got %d more bytes ( %u total / %u max )\n",opres,transaction->incomingHeader.headerRAWSize,transaction->incomingHeader.MAXheaderRAWSize);
+
+      //Some clients send a line break after a POST body that its Content-Length does not count , it is now the start of the next
+      //request. RFC 9112 2.2 : ignore ( at least ) one empty line before a request line. More of them are still a 400.
+      if ( (!emptyLineSkipped) && (transaction->incomingHeader.parsingResumeOffset==0) )
+      {
+        char * request=transaction->incomingHeader.headerRAW;
+        unsigned int size=transaction->incomingHeader.headerRAWSize;
+        if ( (size==1) && (request[0]=='\r') ) { continue; } //Its LF has not arrived yet
+
+        unsigned int skip=0;
+        if (request[0]=='\n') { skip=1; } else
+        if ( (request[0]=='\r') && (request[1]=='\n') ) { skip=2; }
+
+        if (skip>0)
+        {
+          emptyLineSkipped=1;
+          memmove(request,request+skip,size-skip+1); //with its null terminator
+          transaction->incomingHeader.headerRAWSize-=skip;
+          if (transaction->incomingHeader.headerRAWSize==0) { continue; } //The connection is idle again
+        }
+      }
 
       if (!keepAnalyzingHTTPHeader(instance,transaction))
       {
@@ -258,6 +353,7 @@ int receiveAndParseIncomingHTTPRequest(struct AmmServer_Instance * instance,stru
          successulHTTPTransaction=0;
        } else
        {
+         KeepBytesOfNextRequest(transaction);
          successulHTTPTransaction=1;
        }
        doneReceiving=1;

@@ -463,6 +463,150 @@ class TestRequestsInPieces(ServerTestCase):
                 connection.close()
 
 
+class TestPipelinedRequests(ServerTestCase):
+    """Requests sent without waiting for the answers are all answered, in order, and never mixed up."""
+    server_binary = TESTSERVICE_BINARY
+    server_config = {"Timeout": 2}
+
+    def _get(self, value, headers=None):
+        return make_request("GET", "/echo.html?a=%s" % value, headers, port=self.port)
+
+    def _post(self, value, chunked=False, body=None):
+        body = body if body is not None else multipart_body(field="b", value=value)
+        framing = ("Transfer-Encoding", "chunked") if chunked else ("Content-Length", str(len(body)))
+        if chunked:
+            body = chunk_encode(body, [7, 50]).replace(b"0\r\n\r\n", b"0\r\nX-Trailer: 1\r\n\r\n")
+        return make_request("POST", "/echo.html", [
+            ("Content-Type", "multipart/form-data; boundary=%s" % MULTIPART_BOUNDARY), framing], body, port=self.port)
+
+    def _connect(self):
+        connection = self.connect()
+        connection.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return connection
+
+    def _assert_answers(self, connection, bodies):
+        for number, body in enumerate(bodies):
+            response = connection.read_response("GET")
+            self.assertEqual((response.status, response.body), (200, body), "answer %d" % number)
+
+    def _assert_closed(self, connection):
+        try:
+            self.assertEqual(connection.socket.recv(65536), b"")
+        except ConnectionResetError:
+            pass
+        self.assertEqual(connection.buffer, b"")
+
+    def test_01_more_requests_than_fit_the_buffer(self):
+        connection = self._connect()
+        try:
+            connection.send(b"".join(self._get(number) for number in range(400)))
+            self._assert_answers(connection, [b"a=[%d] b=[]" % number for number in range(400)])
+        finally:
+            connection.close()
+
+    def test_02_bodies_do_not_leak_into_each_other(self):
+        # The same boundary everywhere : a parser reading past a body would find more parts of the same form
+        requests = [self._post("one"), self._post("two", chunked=True), self._get("three"), self._post("four"),
+                    self._post("five"), self._post("six", chunked=True), self._post("seven", chunked=True), self._get("8")]
+        expected = [b"a=[] b=[one]", b"a=[] b=[two]", b"a=[three] b=[]", b"a=[] b=[four]",
+                    b"a=[] b=[five]", b"a=[] b=[six]", b"a=[] b=[seven]", b"a=[8] b=[]"]
+        connection = self._connect()
+        try:
+            for _ in range(5):
+                connection.send(b"".join(requests))
+                self._assert_answers(connection, expected)
+        finally:
+            connection.close()
+
+    def test_03_split_at_every_byte(self):
+        payload = self._post("x", chunked=True) + self._post("y") + self._get("z")
+        expected = [b"a=[] b=[x]", b"a=[] b=[y]", b"a=[z] b=[]"]
+        connection = self._connect()
+        try:
+            for position in range(1, len(payload)):
+                connection.send(payload[:position])
+                time.sleep(0.002)
+                connection.send(payload[position:])
+                self._assert_answers(connection, expected)
+        finally:
+            connection.close()
+
+    def test_04_large_uploads_back_to_back(self):
+        # Larger than the first buffer , and the last piece of a chunked body arrives with whatever follows it
+        connection = self._connect()
+        connection.socket.settimeout(20)
+        try:
+            large = multipart_body(field="c", value="v" * 1500000)
+            payload = b"".join((self._post("", body=large, chunked=True), self._get("1"),
+                                self._post("", body=large), self._get("2"), self._post("3")))
+            connection.send(payload)
+            self._assert_answers(connection, [b"a=[] b=[]", b"a=[1] b=[]", b"a=[] b=[]", b"a=[2] b=[]", b"a=[] b=[3]"])
+        finally:
+            connection.close()
+
+    def test_05_static_and_dynamic_mixed(self):
+        # The epoll fast path answers cached files and hands the rest of the connection to a worker
+        style = make_request("GET", "/style.css", port=self.port)
+        css = self.request("GET", "/style.css").body
+        connection = self._connect()
+        try:
+            connection.send(style + style + self._get(1) + style + make_request("HEAD", "/style.css", port=self.port) + self._get(2))
+            self._assert_answers(connection, [css, css, b"a=[1] b=[]", css])
+            self.assertEqual(connection.read_response("HEAD").status, 200)
+            self._assert_answers(connection, [b"a=[2] b=[]"])
+        finally:
+            connection.close()
+
+    def test_06_second_request_still_arriving(self):
+        second = self._get(2)
+        connection = self._connect()
+        try:
+            connection.send(self._get(1) + second[:20])
+            self._assert_answers(connection, [b"a=[1] b=[]"])
+            connection.send(second[20:])
+            self._assert_answers(connection, [b"a=[2] b=[]"])
+        finally:
+            connection.close()
+
+    def test_07_nothing_is_answered_after_the_last_request(self):
+        smuggled = self._get("smuggled")
+        for last in (self._get(1, [("Connection", "close")]),
+                     self._get(1, [("Content-Length", str(len(smuggled)))])):  # the body of a GET is not a request
+            connection = self._connect()
+            try:
+                connection.send(last + smuggled)
+                self._assert_answers(connection, [b"a=[1] b=[]"])
+                self._assert_closed(connection)
+            finally:
+                connection.close()
+
+    def test_08_error_ends_the_connection(self):
+        connection = self._connect()
+        try:
+            connection.send(self._get(1) + b"GET /echo.html?a=2 HTTP/1.1\r\nContent-Length : 5\r\n\r\n" + self._get(3))
+            self._assert_answers(connection, [b"a=[1] b=[]"])
+            self.assertEqual(connection.read_response("GET").status, 400)
+            self._assert_closed(connection)
+        finally:
+            connection.close()
+
+    def test_09_line_break_after_a_body(self):
+        # Old clients send one that Content-Length does not count , RFC 9112 2.2 wants it ignored
+        for pause in (0, 0.05):
+            connection = self._connect()
+            try:
+                for number in range(3):
+                    connection.send(self._post(number) + b"\r")
+                    time.sleep(pause)
+                    connection.send(b"\n" + self._get(number))
+                    self._assert_answers(connection, [b"a=[] b=[%d]" % number, b"a=[%d] b=[]" % number])
+                connection.send(self._post("last") + b"\r\n")
+                self._assert_answers(connection, [b"a=[] b=[last]"])
+                self._assert_closed(connection)  # an idle connection that times out , not a bad request
+            finally:
+                connection.close()
+
+
 class TestRequestDeadline(ServerTestCase):
     """Timeout is per packet. A whole request gets 4 of them , and more if its bytes keep coming at 500 per second."""
     server_config = {"Timeout": 1}

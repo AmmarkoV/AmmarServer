@@ -182,7 +182,8 @@ This is fast but means the buffer's lifetime and any pointer-recalculation-on-re
 - `recvHTTPHeader.c` — owns the receive loop and buffer growth (`growHeader`, used for POST bodies that exceed
   the initial allocation).
 - `generic_header_tools.c` — the line-splitting state machine (`keepAnalyzingHTTPHeader`), header-completeness
-  detection (`HTTPRequestIsComplete` — POST uses `Content-Length`, everything else scans for a blank line), and
+  detection (`HTTPRequestIsComplete` — POST uses `Content-Length`, everything else scans for a blank line; bytes that
+  arrive behind the end of a request are kept for the next one, see `KeepBytesOfNextRequest`), and
   the buffer-growth/pointer-recalculation machinery.
 - `http_header_analysis.c` — `ProcessFirstHTTPLine()` parses the request line (method, resource path, query
   string) and does the path-traversal safety checks (`FilenameStripperOk`, `StripHTMLCharacters_Inplace`,

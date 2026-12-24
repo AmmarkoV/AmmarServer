@@ -581,6 +581,7 @@ int ServeClientInternal(struct AmmServer_Instance * instance , struct HTTPTransa
    safeFree(transaction->incomingHeader.headerRAW,transaction->incomingHeader.headerRAWSize);
    transaction->incomingHeader.headerRAW=0;
   }
+  forgetBytesReceivedAhead(transaction);
 
   //fprintf(stderr,"closed\n");
 

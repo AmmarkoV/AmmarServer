@@ -424,9 +424,14 @@ static unsigned int LineWalkerLimit(const struct HTTPHeader * output)
   if (limit>output->MAXheaderRAWSize) { limit=output->MAXheaderRAWSize; }
 
   if (output->headerRAWHeadSize==0) { return limit; }
-  if ( (output->requestType==POST) && (MASTER_ENABLE_POST) && (!output->chunked) && (output->boundary!=0) ) { return limit; }
-
   unsigned int headerLength=output->headerRAWHeadSize+1;
+  if ( (output->requestType==POST) && (MASTER_ENABLE_POST) && (!output->chunked) && (output->boundary!=0) )
+   {
+     //Never past the body , what follows it is the next request and may well be a multipart POST with the same boundary
+     if ( (limit>headerLength) && (output->ContentLength<limit-headerLength) ) { limit=headerLength+(unsigned int) output->ContentLength; }
+     return limit;
+   }
+
   return (limit>headerLength) ? headerLength : limit;
 }
 
@@ -492,8 +497,6 @@ int keepAnalyzingHTTPHeader(struct AmmServer_Instance * instance,struct HTTPTran
 */
 int HTTPRequestIsComplete(struct AmmServer_Instance * instance,struct HTTPTransaction * transaction)
 {
-  unsigned int HeaderEndDetectedByCurrentScan=0;
-
   if ( (transaction->incomingHeader.requestType == POST) && (transaction->incomingHeader.chunked) )
   {
      LocateHeaderEnd(&transaction->incomingHeader);
@@ -606,19 +609,24 @@ int HTTPRequestIsComplete(struct AmmServer_Instance * instance,struct HTTPTransa
 
        transaction->incomingHeader.headerRAWRequestedSize = totalHTTPRecvSize;
        return 0;
-     } else
-     if (transaction->incomingHeader.headerRAWSize <=  totalHTTPRecvSize )
-     {
-       return 1;
      }
+
+     return 1; //All of the body is here , maybe with the next request behind it ( see HTTPRequestLength )
   }
 
 
-  //In other cases just scan for the two consecutive new lines
-  return HTTPHeaderScanForHeaderEndFromEnd(
-                                           transaction->incomingHeader.headerRAW ,
-                                           0,
-                                           transaction->incomingHeader.headerRAWSize ,
-                                           &HeaderEndDetectedByCurrentScan
-                                          );
+  //In other cases the request ends with the first blank line
+  LocateHeaderEnd(&transaction->incomingHeader);
+  return (transaction->incomingHeader.headerRAWHeadSize!=0);
+}
+
+unsigned int HTTPRequestLength(const struct HTTPHeader * request)
+{
+  if (request->headerRAWHeadSize==0) { return request->headerRAWSize; } //No header , nothing to tell apart
+
+  unsigned long length=(unsigned long) request->headerRAWHeadSize+1;
+  if (request->requestType==POST) //The only requests whose body we read , see ValidateParsedRequest()
+   { length+=(request->chunked) ? (unsigned long) request->chunkedScanOffset : request->ContentLength; }
+
+  return (length<request->headerRAWSize) ? (unsigned int) length : request->headerRAWSize;
 }

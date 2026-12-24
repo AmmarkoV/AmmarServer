@@ -69,6 +69,13 @@ int HTTPHeaderScanForHeaderEndFromEnd(char * request,unsigned int dontSearchBefo
 
 int HTTPRequestIsComplete(struct AmmServer_Instance * instance,struct HTTPTransaction * transaction);
 
+/**
+* @brief Where a request ends , only valid after HTTPRequestIsComplete() returned 1 and before its chunked body is decoded
+* @ingroup HTTPanalysis
+* @param The request
+* @retval Bytes of headerRAW that belong to the request ( header + body ) , anything after them is the next request*/
+unsigned int HTTPRequestLength(const struct HTTPHeader * request);
+
 #ifdef __cplusplus
 }
 #endif

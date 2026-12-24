@@ -150,7 +150,8 @@ static int ParseTrailerSection(const char * body,unsigned int bodyLength,unsigne
 /*Shared walker.  writeBody==0 means scan only ; otherwise decoded bytes are
   copied down ( write pointer never overtakes the read pointer ).
   resumeOffset/resumeDecoded ( both or neither ) are where to start and get
-  moved past every chunk that has completely arrived.*/
+  moved past every chunk that has completely arrived , and past the trailers
+  once the body is complete.*/
 static enum HTTPChunkedScanResult WalkChunkedBody(
                                                    char * writeBody,
                                                    const char * body,
@@ -182,7 +183,8 @@ static enum HTTPChunkedScanResult WalkChunkedBody(
         if (res==0) { return HTTP_CHUNKED_INCOMPLETE; } else
         if (res==-1) { return HTTP_CHUNKED_ERROR_BAD; }
 
-        if (decodedSize!=0) { *decodedSize=(unsigned int) decoded; }
+        if (decodedSize!=0)  { *decodedSize=(unsigned int) decoded; }
+        if (resumeOffset!=0) { *resumeOffset=readPos; } //Whatever follows is the next request
         return HTTP_CHUNKED_COMPLETE;
       }
 

@@ -158,7 +158,7 @@ static int find_header_terminator(const char * buf,unsigned int len,unsigned int
   return 0;
 }
 
-static enum FastPathOneRequestResult TryServeOneRequest(struct AmmServer_Instance * instance,int clientsock,const char * ipStr)
+static enum FastPathOneRequestResult TryServeOneRequest(struct AmmServer_Instance * instance,int clientsock,char * ipStr)
 {
   char peek[FASTPATH_PEEK_CAP+1];
   ssize_t peeked = recv(clientsock,peek,FASTPATH_PEEK_CAP,MSG_PEEK|MSG_DONTWAIT);

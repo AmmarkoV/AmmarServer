@@ -583,6 +583,13 @@ struct HTTPTransaction
 
   int clientSock;
   int clientDisconnected;
+
+  //Bytes that arrived behind the end of a request , a client may send its next requests without waiting for the answer
+  //( pipelining ). They belong to the connection and not to the request , receivedAheadOffset is the first unused one.
+  char * receivedAhead;
+  unsigned int receivedAheadOffset;
+  unsigned int receivedAheadSize;
+
   unsigned int clientListID;
   unsigned int threadID;
   int prespawnedThreadFlag;
