@@ -257,7 +257,8 @@ void * saveFileContent_callback(struct AmmServer_DynamicRequest * rqst)
       char filePath[MAX_FILE_PATH]={0};
       snprintf(filePath,sizeof(filePath),"%sprojects/%s/files/%s",dataRoot,p->id,relativePath);
 
-      if ( AmmServer_WriteFileFromMemory(filePath,(content!=0)?content:"",contentLength) )
+      //An empty document is fine , a request without the field is not and must not empty the file
+      if ( (content!=0) && (AmmServer_WriteFileFromMemory(filePath,content,contentLength)) )
       {
         ++p->files[fileIndex].version;
         newVersion = p->files[fileIndex].version;

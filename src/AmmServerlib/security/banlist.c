@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <arpa/inet.h>
 
 //One "IP BANNED_UNTIL_EPOCH LEVEL" line per IP , every process re-reads it when it changes , writers hold flock(LOCK_EX)
 //If it can't be opened ( e.g. no db/ directory in the cwd ) bans still work , just only inside this process
@@ -40,6 +41,20 @@ void banlist_disable()
   banlistDisabled=1;
 }
 
+#define BANLIST_MAX_EXEMPT 16
+static char exemptIPs[BANLIST_MAX_EXEMPT][MAX_IP_STRING_SIZE]; //--neverban , filled once at startup like banlistDisabled
+static unsigned int exemptCount=0;
+
+int banlist_neverBan(const char * ip)
+{
+  unsigned char address[sizeof(struct in6_addr)];
+  if ( (ip==0) || (exemptCount>=BANLIST_MAX_EXEMPT) ) { return 0; }
+  if ( (inet_pton(AF_INET,ip,address)!=1) && (inet_pton(AF_INET6,ip,address)!=1) ) { return 0; }
+  snprintf(exemptIPs[exemptCount],MAX_IP_STRING_SIZE,"%s",ip);
+  ++exemptCount;
+  return 1;
+}
+
 int executeBanlist(const char * filename)
 {
   AmmServer_Stub("banlist not implemented..");
@@ -54,6 +69,7 @@ static int isExempt(const char * ip)
   if (strncmp(ip,"127.",4)==0) { return 1; }
   if (strcmp(ip,"::1")==0)     { return 1; }
   if (strncmp(ip,"::ffff:127.",11)==0) { return 1; }
+  for (unsigned int i=0; i<exemptCount; i++) { if (strcmp(ip,exemptIPs[i])==0) { return 1; } }
   return 0;
 }
 

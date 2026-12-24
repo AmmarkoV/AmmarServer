@@ -30,6 +30,7 @@ static void destroySessionEntryCallback(void * payload)
   if (entry==0) { return; }
   pthread_mutex_lock(&entry->lock);   //Wait for any thread that is still using this entry
   pthread_mutex_unlock(&entry->lock); //Nobody else can reach it anymore , see above
+  if ( (entry->list!=0) && (entry->list->sessionsOfBucket[entry->ownerBucket]>0) ) { --entry->list->sessionsOfBucket[entry->ownerBucket]; }
   if (entry->data!=0) { hashMap_Destroy(entry->data); }
   pthread_mutex_destroy(&entry->lock);
   free(entry);
@@ -39,6 +40,7 @@ struct sessionListContext * sessionList_initialize(const char * serverName)
 {
   struct sessionListContext * ctx = (struct sessionListContext *) malloc(sizeof(struct sessionListContext));
   if (ctx==0) { return 0; }
+  memset(ctx,0,sizeof(struct sessionListContext));
 
   ctx->sessionTable = hashMap_Create(64,64,(void*)destroySessionEntryCallback,0);
   if (ctx->sessionTable==0) { free(ctx); return 0; }
@@ -61,38 +63,50 @@ static int sessionIsExpired(struct sessionEntry * entry)
   return ( (time(0) - entry->lastSeen) > SESSION_IDLE_TIMEOUT_SECONDS );
 }
 
-//Caller must already hold sessionList->tableLock
-static void evictOldestSessionIfAtCapacity(struct sessionListContext * sessionList)
+static unsigned int ownerBucketOfIP(const char * ip)
+{
+  unsigned int hash=2166136261u; //FNV-1a
+  if (ip!=0) { for (; *ip!=0; ip++) { hash=(hash^(unsigned char) *ip)*16777619u; } }
+  return hash%SESSION_OWNER_BUCKETS;
+}
+
+/*
+  FIX (remote logout DoS) : The session with the oldest activity used to be evicted , whoever it belonged to. Anybody asking
+  for a session enabled page MAX_SESSIONS times without sending a cookie ( under a second of requests ) logged every user out.
+  An expired session still goes first. Otherwise the IP that has the most sessions pays for the new one , with a session that
+  no request ever came back for if it has one , so a flood replaces its own sessions. Users that share the IP of a flood ( or
+  that all arrive through the same reverse proxy ) keep theirs for as long as any of those are left.
+  Caller must already hold sessionList->tableLock
+*/
+static void evictSessionIfAtCapacity(struct sessionListContext * sessionList)
 {
   if (hashMap_GetCurrentNumberOfEntries(sessionList->sessionTable) < MAX_SESSIONS) { return; }
 
-  unsigned int n = (unsigned int) hashMap_GetCurrentNumberOfEntries(sessionList->sessionTable);
-  unsigned int i=0;
-  int found=0;
-  time_t oldest=0;
-  char oldestKey[SESSION_TOKEN_STRING_SIZE]={0};
+  unsigned int i=0,heaviest=0;
+  for (i=1; i<SESSION_OWNER_BUCKETS; i++)
+  { if (sessionList->sessionsOfBucket[i]>sessionList->sessionsOfBucket[heaviest]) { heaviest=i; } }
 
+  unsigned int n = (unsigned int) hashMap_GetCurrentNumberOfEntries(sessionList->sessionTable);
+  struct sessionEntry * victim=0;
   for (i=0; i<n; i++)
   {
     unsigned int payloadLength=0;
     struct sessionEntry * e = (struct sessionEntry *) hashMap_GetPayloadAtIndex(sessionList->sessionTable,i,&payloadLength);
     if (e==0) { continue; }
-    if ( (!found) || (e->lastSeen<oldest) )
-    {
-      found=1;
-      oldest=e->lastSeen;
-      char * key = hashMap_GetKeyAtIndex(sessionList->sessionTable,i);
-      if (key!=0) { snprintf(oldestKey,SESSION_TOKEN_STRING_SIZE,"%s",key); }
-    }
+    if (sessionIsExpired(e)) { victim=e; break; }
+    if (e->ownerBucket!=heaviest) { continue; }
+    if ( (victim==0) ||
+         (e->cameBack<victim->cameBack) ||
+         ( (e->cameBack==victim->cameBack) && (e->lastSeen<victim->lastSeen) ) ) { victim=e; }
   }
 
-  if (found) { hashMap_RemoveKey(sessionList->sessionTable,oldestKey); }
+  if (victim!=0) { hashMap_RemoveKey(sessionList->sessionTable,victim->token); }
 }
 
 //Caller must already hold sessionList->tableLock
-static struct sessionEntry * createSessionLocked(struct sessionListContext * sessionList,char * tokenOut,unsigned int tokenOutSize)
+static struct sessionEntry * createSessionLocked(struct sessionListContext * sessionList,const char * ip,char * tokenOut,unsigned int tokenOutSize)
 {
-  evictOldestSessionIfAtCapacity(sessionList);
+  evictSessionIfAtCapacity(sessionList);
 
   struct sessionEntry * entry = (struct sessionEntry *) malloc(sizeof(struct sessionEntry));
   if (entry==0) { return 0; }
@@ -127,6 +141,10 @@ static struct sessionEntry * createSessionLocked(struct sessionListContext * ses
     return 0;
   }
 
+  entry->list = sessionList;
+  entry->ownerBucket = ownerBucketOfIP(ip);
+  ++sessionList->sessionsOfBucket[entry->ownerBucket];
+
   snprintf(tokenOut,tokenOutSize,"%s",entry->token);
   return entry;
 }
@@ -152,6 +170,26 @@ static struct sessionEntry * findSessionLocked(struct sessionListContext * sessi
   return entry;
 }
 
+//Caller must already hold sessionList->tableLock
+static int resumeSessionLocked(struct sessionListContext * sessionList,const char * cookieValue,char * sessionTokenOut,unsigned int sessionTokenOutSize)
+{
+  struct sessionEntry * entry = findSessionLocked(sessionList,cookieValue);
+  if (entry==0) { return 0; }
+  entry->lastSeen = time(0);
+  entry->cameBack = 1;
+  snprintf(sessionTokenOut,sessionTokenOutSize,"%s",entry->token);
+  return 1;
+}
+
+int sessionList_Resume(struct sessionListContext * sessionList,const char * cookieValue,char * sessionTokenOut,unsigned int sessionTokenOutSize)
+{
+  if ( (sessionList==0) || (sessionTokenOut==0) ) { return 0; }
+  pthread_mutex_lock(&sessionList->tableLock);
+  int found = resumeSessionLocked(sessionList,cookieValue,sessionTokenOut,sessionTokenOutSize);
+  pthread_mutex_unlock(&sessionList->tableLock);
+  return found;
+}
+
 int getSessionFromHeader(
                           struct sessionListContext * sessionList,
                           const char * connectionIP ,
@@ -167,16 +205,13 @@ int getSessionFromHeader(
 
   pthread_mutex_lock(&sessionList->tableLock);
 
-  struct sessionEntry * entry = findSessionLocked(sessionList,cookieValue);
-  if (entry!=0)
+  if (resumeSessionLocked(sessionList,cookieValue,sessionTokenOut,sessionTokenOutSize))
   {
-    entry->lastSeen = time(0);
-    snprintf(sessionTokenOut,sessionTokenOutSize,"%s",entry->token);
     pthread_mutex_unlock(&sessionList->tableLock);
     return 1;
   }
 
-  entry = createSessionLocked(sessionList,sessionTokenOut,sessionTokenOutSize);
+  struct sessionEntry * entry = createSessionLocked(sessionList,connectionIP,sessionTokenOut,sessionTokenOutSize);
   pthread_mutex_unlock(&sessionList->tableLock);
 
   if (entry==0) { return 0; }

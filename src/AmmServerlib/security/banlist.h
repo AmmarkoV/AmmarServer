@@ -25,4 +25,10 @@ int banlist_isScannerProbe(const char * resource);
 *         BANLIST_SHARED_FILE is neither read nor written ). Meant for multi-IP tests , call before clients are served. */
 void banlist_disable();
 
+/** @brief --neverban IP : never ban this address or count strikes against it , can be used up to BANLIST_MAX_EXEMPT times.
+*          Needed when a reverse proxy on another machine is in front of the server : every client then has the address of the
+*          proxy , so the first scanner that comes along would get all of them banned. Call before clients are served.
+* @retval 1=Success , 0=Not an IP address , or too many of them */
+int banlist_neverBan(const char * ip);
+
 #endif // BANLIST_H_INCLUDED

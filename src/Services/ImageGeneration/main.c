@@ -37,7 +37,7 @@ int DEFAULT_BINDING_PORT = 8080;  // <--- Change this to 80 if you want to bind 
 char webserver_root[MAX_FILE_PATH]=WEBSERVERROOT; // <- change this to the directory that contains your content if you dont want to use the default public_html dir..
 char templates_root[MAX_FILE_PATH]="public_html/templates/";
 
-int DEACTIVATE_EMAIL =1;
+int DEACTIVATE_EMAIL =1; //Anybody that can reach /mail can have mail sent to any address when this is 0
 
 struct AmmServer_Instance  * default_server=0;
 //------------------------------------------------
@@ -337,7 +337,8 @@ void * prepare_image_content_callback(struct AmmServer_DynamicRequest  * rqst)
 //This function prepares the content of  stats context , ( stats.content )
 void * sendMail(struct AmmServer_DynamicRequest  * rqst)
 {
-  if  ((_GETexists(rqst,"user")) && (_GETexists(rqst,"server") ) )
+  //FIX : nothing looked at DEACTIVATE_EMAIL
+  if  ((!DEACTIVATE_EMAIL) && (_GETexists(rqst,"user")) && (_GETexists(rqst,"server") ) )
     {
         char user[MAX_QUERY_SIZE]   = {0};
         char server[MAX_QUERY_SIZE] = {0};

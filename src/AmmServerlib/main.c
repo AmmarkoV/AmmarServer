@@ -472,6 +472,7 @@ struct AmmServer_Instance * AmmServer_StartWithArgs(const char * name ,
     if ((strcmp(argv[i],"-conf")==0)&&(argcUI>i+1))        { snprintf(configuration_file,MAX_FILE_PATH,"%s",argv[i+1]); fprintf(stderr,"Reading Configuration file %s \n",configuration_file); } else
     if ((strcmp(argv[i],"-sslcert")==0)&&(argcUI>i+1))     { snprintf(sslCert,MAX_FILE_PATH,"%s",argv[i+1]);            fprintf(stderr,"SSL certificate set to %s \n",sslCert); } else
     if ((strcmp(argv[i],"-sslkey")==0)&&(argcUI>i+1))      { snprintf(sslKey,MAX_FILE_PATH,"%s",argv[i+1]);             fprintf(stderr,"SSL private key set to %s \n",sslKey); } else
+    if ((strcmp(argv[i],"--neverban")==0)&&(argcUI>i+1))   { if (banlist_neverBan(argv[i+1])) { fprintf(stderr,"Will never ban %s \n",argv[i+1]); } else { AmmServer_Error("--neverban %s ignored , not an IP address or too many of them\n",argv[i+1]); } } else
     if (strcmp(argv[i],"--nobanlist")==0)                  { banlist_disable(); AmmServer_Warning("--nobanlist : IP bans are DISABLED for this process ( nothing enforced , no strikes , db/autoban untouched ) - for testing only\n"); }
    }
   }
@@ -1041,7 +1042,20 @@ int _SESSIONexists(struct AmmServer_DynamicRequest * rqst,const char * name)
 
 int _SESSIONset(struct AmmServer_DynamicRequest * rqst,const char * name,const char * value)
 {
-  if ( (rqst==0) || (rqst->instance==0) ) { return 0; }
+  if ( (rqst==0) || (rqst->instance==0) || (name==0) || (value==0) ) { return 0; }
+
+  //The first thing stored creates the session , see sessionList_Resume()
+  if ( (rqst->sessionToken[0]==0) && (rqst->useSessionLifecycle) )
+  {
+    unsigned int isNewSession=0;
+    if (!getSessionFromHeader(rqst->instance->sessionList,rqst->clientIP,0,0,rqst->sessionToken,sizeof(rqst->sessionToken),&isNewSession)) { return 0; }
+    if (!AmmServer_SetCookie(rqst,SESSION_COOKIE_NAME,rqst->sessionToken,0,1))
+    { //The client would never learn about it
+      sessionList_Destroy(rqst->instance->sessionList,rqst->sessionToken);
+      rqst->sessionToken[0]=0;
+      return 0;
+    }
+  }
   return sessiontList_StoreInfo(rqst->instance->sessionList,rqst->sessionToken,name,value);
 }
 

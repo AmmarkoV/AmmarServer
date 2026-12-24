@@ -307,11 +307,7 @@ int astringWriteFileFromMemory(const char * filename,const char * memory , unsig
         fprintf(stderr,YELLOW "astringWriteFileFromMemory: Cannot write null memory buffer\n" NORMAL);
         return 0 ;
     }
-    if (memoryLength==0)
-    {
-        fprintf(stderr,"astringWriteFileFromMemory: Cannot write empty memory buffer\n");
-        return 0 ;
-    }
+    //FIX : an empty buffer used to be refused , so an empty file could not be created and a file could not be emptied
 
     FILE * pFile=0;
     size_t result;
@@ -332,7 +328,11 @@ int astringWriteFileFromMemory(const char * filename,const char * memory , unsig
         return 0;
     }
 
-    // terminate
-    fclose (pFile);
+    // terminate , this is where a full disk shows up for anything small enough to still be in the stdio buffer
+    if (fclose (pFile)!=0)
+    {
+        fprintf(stderr,RED "astringWriteFileFromMemory: Could not write the whole file onto disk %s \n" NORMAL,filename);
+        return 0;
+    }
     return 1;
 }

@@ -40,11 +40,14 @@ void * compile_callback(struct AmmServer_DynamicRequest * rqst)
            "timeout 60 pdflatex -interaction=nonstopmode -no-shell-escape main.tex >> '../compile.log' 2>&1",
            filesDir);
 
-  char scratch[16]={0};
-  AmmServer_ExecuteCommandLine(command,scratch,sizeof(scratch));
-
+  //FIX : the check for main.pdf below also found the one of an earlier compile , so a document that no longer compiles was
+  //reported as OK and its old PDF was published as a new version
   char pdfPath[MAX_FILE_PATH]={0};
   snprintf(pdfPath,sizeof(pdfPath),"%s/main.pdf",filesDir);
+  remove(pdfPath); //Not AmmServer_EraseFile , that only empties the file
+
+  char scratch[16]={0};
+  AmmServer_ExecuteCommandLine(command,scratch,sizeof(scratch));
 
   unsigned int logLength=0;
   char * logContent = AmmServer_ReadFileToMemory(logPath,&logLength);

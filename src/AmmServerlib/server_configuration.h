@@ -219,6 +219,12 @@ extern int varSocketTimeoutREAD_seconds;
 #define DEFAULT_SOCKET_WRITE_TIMEOUT_SECS 8
 extern int varSocketTimeoutWRITE_seconds;
 
+/**  @brief The timeouts above restart with every byte , so they do not stop a client that sends one now and then.
+             A whole request ( and a whole TLS handshake ) may take this many read timeouts .. */
+#define REQUEST_DEADLINE_IN_READ_TIMEOUTS 4
+/**  @brief .. plus the time its bytes need at this rate , so a big upload over a slow line is not cut off */
+#define REQUEST_MINIMUM_BYTES_PER_SECOND 500
+
 /**  @brief Global keep-alive switch , can be disabled with `KeepAlive Off` in the configuration file */
 extern int KEEPALIVE_ENABLED;
 
@@ -249,7 +255,7 @@ extern int MAX_CACHE_SIZE_FOR_EACH_FILE_IN_MB;
 /** @brief A session with no activity for this many seconds is treated as expired and lazily evicted on next touch */
 extern int SESSION_IDLE_TIMEOUT_SECONDS;
 /** @brief Maximum number of simultaneous sessions kept in memory ( per instance of AmmarServer ) - past this,
-           the single oldest ( by last activity ) session is evicted to make room for a new one */
+           one session of the IP that has the most of them is evicted to make room for a new one ( see cache/session_list.c ) */
 extern int MAX_SESSIONS;
 
 

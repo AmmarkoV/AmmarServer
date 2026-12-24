@@ -38,6 +38,7 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 #include "../cache/file_caching.h"
 #include "../header_analysis/generic_header_tools.h"
 #include "../cache/client_list.h"
+#include "../security/banlist.h"
 #include "../tools/http_tools.h"
 #include "../tools/time_provider.h"
 #include "../tools/logs.h"
@@ -157,7 +158,7 @@ static int find_header_terminator(const char * buf,unsigned int len,unsigned int
   return 0;
 }
 
-static enum FastPathOneRequestResult TryServeOneRequest(struct AmmServer_Instance * instance,int clientsock)
+static enum FastPathOneRequestResult TryServeOneRequest(struct AmmServer_Instance * instance,int clientsock,const char * ipStr)
 {
   char peek[FASTPATH_PEEK_CAP+1];
   ssize_t peeked = recv(clientsock,peek,FASTPATH_PEEK_CAP,MSG_PEEK|MSG_DONTWAIT);
@@ -334,8 +335,6 @@ static enum FastPathOneRequestResult TryServeOneRequest(struct AmmServer_Instanc
   if (!is_head) { memcpy(responseBuf+header_out_len,cached_buffer,body_len); }
   freeMallocIfNeeded(cached_buffer,freeContentAfterUsingIt); //copied what we need , done with the cache's own buffer
 
-  char ipStr[MAX_IP_STRING_SIZE]={0}; unsigned int port=0;
-  getSocketIPAddress(instance,clientsock,ipStr,MAX_IP_STRING_SIZE,&port);
   clientID cid = clientList_GetClientId(instance->clientList,ipStr);
 
   ssize_t sent = send(clientsock,responseBuf,total,MSG_DONTWAIT|MSG_NOSIGNAL);
@@ -408,13 +407,18 @@ int EpollFastPath_TryServe(struct AmmServer_Instance * instance,int clientsock)
   if (instance->settings.PASSWORD_PROTECTION) { return 0; }
   if (instance->cache==0) { return 0; }
 
+  //FIX : a banned IP was still served every cached file from here. The worker is the one that drops it.
+  char ipStr[MAX_IP_STRING_SIZE]={0}; unsigned int port=0;
+  getSocketIPAddress(instance,clientsock,ipStr,MAX_IP_STRING_SIZE,&port);
+  if (banlist_isIPBanned(ipStr)) { return 0; }
+
   int servedAny=0;
   unsigned int iterations=0;
 
   while (iterations<FASTPATH_MAX_PIPELINED_REQUESTS)
    {
      ++iterations;
-     enum FastPathOneRequestResult result = TryServeOneRequest(instance,clientsock);
+     enum FastPathOneRequestResult result = TryServeOneRequest(instance,clientsock,ipStr);
 
      if (result==FASTPATH_AGAIN) { servedAny=1; continue; } //more of this connection's own pipelined requests -
                                                               //keep going without any hand-off at all

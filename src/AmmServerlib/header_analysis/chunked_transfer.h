@@ -32,6 +32,24 @@ enum HTTPChunkedScanResult HTTPChunkedBodyScan(
                                               );
 
 /**
+* @brief Same as HTTPChunkedBodyScan for a body that is still arriving , without walking the chunks it has already seen again
+* @param body Start of the chunked framing ( first chunk-size line ) , the same on every call
+* @param bodyLength Bytes currently buffered
+* @param maxDecodedSize Largest decoded body we are willing to accept
+* @param resumeOffset Input/Output , start with 0 and keep the value between calls
+* @param resumeDecoded Input/Output , start with 0 and keep the value between calls
+* @param decodedSize Output , decoded payload size , only set when the body is complete
+* @retval See enum HTTPChunkedScanResult */
+enum HTTPChunkedScanResult HTTPChunkedBodyScanResume(
+                                                      const char * body,
+                                                      unsigned int bodyLength,
+                                                      unsigned long maxDecodedSize,
+                                                      unsigned int * resumeOffset,
+                                                      unsigned int * resumeDecoded,
+                                                      unsigned int * decodedSize
+                                                    );
+
+/**
 * @brief Scan and decode a complete chunked body in place , removing chunk framing
 * @param body Start of the chunked framing , writable , decoded data is copied down to the same address
 * @param bodyLength Bytes buffered ( must contain a complete body )

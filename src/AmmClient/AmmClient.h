@@ -149,6 +149,8 @@ int AmmClient_RecvFile(
 
 /**
 * @brief Perform a POST operation and fully  send a file to a server ( instead of crafting the request yourself and doing multiple AmmClient_Send/AmmClient_Recv calls )
+*        This only sends : the server's response is left on the connection for the caller to read with AmmClient_Recv. With keepAlive that
+*        has to happen before the next request , otherwise AmmClient_RecvFile gets the response of the upload instead of its file.
 * @ingroup AmmClient
 * @param Pointer to AmmClient instance that has to have been initialized using AmmClient_Initialize
 * @param URI of resource requested from server, a slash is prefixed so a URI containing "index.html" will result in a GET /index.html request

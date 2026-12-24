@@ -344,6 +344,9 @@ char * dynamicRequest_serveContent
           *compressionSupported=0;
           shared_context->callback_cooldown=1;
           *memSize=shared_context->requestContext.contentSize;
+          //FIX : the page the callback made came back without the status code it gave it , a 404 or 503 was a 200 for
+          //everybody that asked during the cooldown. ( Its cookies are not repeated , they were for that one client )
+          if (responseCodeOut!=0) { *responseCodeOut=shared_context->lastResponseCode; }
           if (needs_shared_lock)
             {
               //FIX (use-after-free) : return a private copy , see snapshotSharedDynamicContent()
@@ -398,21 +401,9 @@ char * dynamicRequest_serveContent
                            cookieValue[cookieValueLength]=0;
                          }
 
-                        unsigned int isNewSession=0;
-                        if (
-                            getSessionFromHeader(
-                                                 instance->sessionList,
-                                                 0,//const char * connectionIP ,
-                                                 cookieValue,
-                                                 0,//const char * BrowserIdentifier
-                                                 rqst->sessionToken,
-                                                 sizeof(rqst->sessionToken),
-                                                 &isNewSession
-                                                 )
-                           )
-                            {
-                              if (isNewSession) { AmmServer_SetCookie(rqst,SESSION_COOKIE_NAME,rqst->sessionToken,0,1); }
-                            }
+                        //Only looks the session up , a visitor without one gets it from _SESSIONset() if and when the
+                        //callback has something to remember
+                        sessionList_Resume(instance->sessionList,cookieValue,rqst->sessionToken,sizeof(rqst->sessionToken));
                       }
 
                      ///--------------------------------------------
@@ -499,6 +490,7 @@ char * dynamicRequest_serveContent
                       {
                         *responseCodeOut = rqst->headerResponse;
                       }
+                     if (needs_shared_lock) { shared_context->lastResponseCode = rqst->headerResponse; } //For whoever is served this page during the cooldown
 
                      safeFree(rqst,sizeof(struct AmmServer_DynamicRequest));
 

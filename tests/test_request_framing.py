@@ -1,11 +1,14 @@
 """Request-target, Host, chunked-body and Expect: 100-continue behavior."""
 
+import socket
 import time
 import unittest
 
 from .harness import (
     MULTIPART_BOUNDARY,
     RANGE_BYTES,
+    TESTSERVICE_BINARY,
+    VALGRIND_LOG_DIR,
     ServerTestCase,
     chunk_encode,
     make_request,
@@ -360,6 +363,138 @@ class TestStrictHeaderSyntax(ServerTestCase):
         self.assertEqual(response.status, 200)
 
 
+class TestRequestsInPieces(ServerTestCase):
+    """How a request is split into packets must not change what it means."""
+    server_binary = TESTSERVICE_BINARY
+
+    def _connect_without_delay(self):
+        connection = self.connect()
+        connection.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return connection
+
+    def _send_split_everywhere(self, request, expected):
+        connection = self._connect_without_delay()
+        try:
+            for position in range(1, len(request)):
+                connection.send(request[:position])
+                time.sleep(0.002)
+                connection.send(request[position:])
+                # A wrongly framed request also shows up as a wrong answer to the next one on this connection
+                response = connection.read_response("POST")
+                self.assertEqual((response.status, response.body), (200, expected),
+                                 "split after %r" % request[:position][-24:])
+        finally:
+            connection.close()
+
+    def _multipart_request(self, framing, body):
+        return make_request("POST", "/echo.html?a=1", [
+            ("Content-Type", "multipart/form-data; boundary=%s" % MULTIPART_BOUNDARY)] + framing,
+            body, port=self.port)
+
+    def test_01_content_length_body(self):
+        body = multipart_body(field="b", value="line one\r\n\r\nline two")
+        request = self._multipart_request([("Content-Length", str(len(body)))], body)
+        self._send_split_everywhere(request, b"a=[1] b=[line one\r\n\r\nline two]")
+
+    def test_02_chunked_body(self):
+        body = multipart_body(field="b", value="value")
+        encoded = chunk_encode(body, [5, 40, 11]).replace(b"0\r\n\r\n", b"0\r\nX-Trailer: 1\r\n\r\n")
+        request = self._multipart_request([("Transfer-Encoding", "chunked")], encoded)
+        self._send_split_everywhere(request, b"a=[1] b=[value]")
+
+    def test_03_bare_line_feeds(self):
+        body = multipart_body(field="b", value="value")
+        head = self._multipart_request([("Content-Length", str(len(body)))], b"").replace(b"\r\n", b"\n")
+        self._send_split_everywhere(head + body, b"a=[1] b=[value]")
+
+    def test_04_one_byte_at_a_time(self):
+        body = multipart_body(field="b", value="value")
+        request = self._multipart_request([("Content-Length", str(len(body)))], body)
+        connection = self._connect_without_delay()
+        try:
+            for position in range(len(request)):
+                connection.send(request[position:position + 1])
+                time.sleep(0.001)
+            self.assertEqual(connection.read_response("POST").body, b"a=[1] b=[value]")
+        finally:
+            connection.close()
+
+    def test_05_body_is_not_served_as_a_request(self):
+        # The LF of the CRLF before Content-Length arriving on its own used to hide that header
+        smuggled = make_request("GET", "/style.css", port=self.port)
+        connection = self._connect_without_delay()
+        try:
+            connection.send(b"POST /echo.html HTTP/1.1\r\nHost: x\r")
+            time.sleep(0.05)
+            connection.send(("\nContent-Length: %d\r\n\r\n" % len(smuggled)).encode("latin-1"))
+            time.sleep(0.05)
+            connection.send(smuggled)
+            self.assertEqual(connection.read_response("POST").body, b"a=[] b=[]")
+            connection.send(make_request("GET", "/echo.html?a=next", port=self.port))
+            self.assertEqual(connection.read_response("GET").body, b"a=[next] b=[]")
+        finally:
+            connection.close()
+
+    def _cpu_seconds(self):
+        with open("/proc/%d/stat" % self.server.process.pid, encoding="latin-1") as stat:
+            fields = stat.read().rsplit(")", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / 100.0
+
+    @unittest.skipIf(VALGRIND_LOG_DIR, "measures time")
+    def test_06_small_packets_do_not_rescan_the_body(self):
+        size = 3 * 1024 * 1024
+        for framing in ("Content-Length: %d\r\n\r\n" % (size + 500),
+                        "Transfer-Encoding: chunked\r\n\r\n"):
+            connection = self._connect_without_delay()
+            try:
+                connection.send(("POST /echo.html HTTP/1.1\r\nHost: x\r\n" + framing).encode("latin-1"))
+                chunked = framing.startswith("Transfer")
+                connection.send(b"4\r\nabcd\r\n" * (size // 9) if chunked else b"x" * size)
+                time.sleep(0.5)
+                before = self._cpu_seconds()
+                for _ in range(500):
+                    connection.send(b"1\r\nx\r\n" if chunked else b"x")
+                    time.sleep(0.001)
+                if chunked:
+                    connection.send(b"0\r\n\r\n")
+                self.assertEqual(connection.read_response("POST").status, 200)
+                self.assertLess(self._cpu_seconds() - before, 0.5, framing)
+            finally:
+                connection.close()
+
+
+class TestRequestDeadline(ServerTestCase):
+    """Timeout is per packet. A whole request gets 4 of them , and more if its bytes keep coming at 500 per second."""
+    server_config = {"Timeout": 1}
+
+    def _drip(self, start, piece, interval, seconds):
+        connection = self.connect()
+        self.addCleanup(connection.close)
+        connection.send(start)
+        connection.socket.settimeout(interval)
+        started = time.time()
+        while time.time() - started < seconds:
+            try:
+                return connection, connection.socket.recv(65536), time.time() - started
+            except socket.timeout:
+                connection.send(piece)
+        connection.socket.settimeout(5.0)
+        return connection, None, seconds
+
+    def test_01_dripping_header_is_given_up_on(self):
+        _, answer, elapsed = self._drip(b"GET / HTTP/1.1\r\nHost: x\r\nX-Slow: ", b"a", 0.3, 12)
+        self.assertIsNotNone(answer, "still being received after 12 seconds")
+        self.assertIn(b" 408 ", answer.split(b"\n")[0])
+        self.assertGreater(elapsed, 3)
+
+    def test_02_slow_upload_is_not_cut_off(self):
+        connection, answer, _ = self._drip(
+            b"POST /formtest.html HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 9000\r\n\r\n", b"x" * 300, 0.3, 7)
+        self.assertIsNone(answer)
+        connection.send(b"x" * 9000)
+        self.assertEqual(connection.read_response("POST").status, 200)
+
+
 class TestExpectAndSizeLimits(ServerTestCase):
     server_config = {"Caching": "On", "EnablePost": "On", "MaxPostTransactionSize": 512}
 
@@ -391,6 +526,23 @@ class TestExpectAndSizeLimits(ServerTestCase):
             self.assertEqual(response.status, 413)
         finally:
             connection.close()
+
+
+class TestBodySizeLimit(ServerTestCase):
+    LIMIT = 100000
+    server_config = {"EnablePost": "On", "MaxPostTransactionSize": LIMIT}
+
+    def test_01_limit_applies_to_the_body_alone(self):
+        for size, status in ((self.LIMIT - 60, 200), (self.LIMIT, 200), (self.LIMIT + 1, 413)):
+            response = self.request("POST", "/formtest.html", [("Content-Length", str(size))],
+                                    b"x" * size if status == 200 else b"")
+            self.assertEqual(response.status, status, size)
+
+    def test_02_chunked(self):
+        for size, status in ((self.LIMIT, 200), (self.LIMIT + 1, 413)):
+            response = self.request("POST", "/formtest.html", [("Transfer-Encoding", "chunked")],
+                                    chunk_encode(b"x" * size, [16384] * 7) if status == 200 else b"%x\r\n" % size)
+            self.assertEqual(response.status, status, size)
 
 
 if __name__ == "__main__":

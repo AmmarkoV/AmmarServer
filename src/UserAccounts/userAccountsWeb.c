@@ -65,7 +65,7 @@ int AmmServer_Login(struct AmmServer_DynamicRequest * rqst,struct UserAccountDat
   if (rqst->sessionToken[0]!=0) { sessionList_Destroy(rqst->instance->sessionList,rqst->sessionToken); }
 
   unsigned int isNewSession=0;
-  if ( ! getSessionFromHeader(rqst->instance->sessionList,0,0,0,rqst->sessionToken,sizeof(rqst->sessionToken),&isNewSession) )
+  if ( ! getSessionFromHeader(rqst->instance->sessionList,rqst->clientIP,0,0,rqst->sessionToken,sizeof(rqst->sessionToken),&isNewSession) )
   {
     return 0;
   }

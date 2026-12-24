@@ -170,6 +170,51 @@ class TestSessions(ServerTestCase):
         self.assertEqual(response.body, b"visits=1")
 
 
+    def test_04_nothing_stored_means_no_session(self):
+        self.assertIsNone(self._session_cookie(self.request("GET", "/session.html?peek=1")))
+        cookie = self._session_cookie(self.request("GET", "/session.html"))
+        self.assertEqual(self.request("GET", "/session.html?peek=1", [("Cookie", cookie)]).body, b"visits=1")
+
+    def _visit_from(self, address, cookie=None):
+        connection = self.connect()
+        connection.close()
+        connection.socket = socket.create_connection(("127.0.0.1", self.port), timeout=5, source_address=(address, 0))
+        return self.request("GET", "/session.html", [("Cookie", cookie)] if cookie else None, connection=connection)
+
+    @unittest.skipIf(VALGRIND_LOG_DIR, "tens of thousands of requests")
+    def test_05_session_flood_does_not_log_others_out(self):
+        # More visitors without a cookie than there is room for ( MAX_SESSIONS , 10000 ) , all from 127.0.0.1
+        returning = self._session_cookie(self.request("GET", "/session.html"))
+        self.assertEqual(self.request("GET", "/session.html", [("Cookie", returning)]).body, b"visits=2")
+        newcomer = self._session_cookie(self._visit_from("127.0.0.2"))
+        time.sleep(1.1)  # so that both are older than everything the flood creates
+
+        request = make_request("GET", "/session.html", port=self.port)
+        connection = self.connect()
+        try:
+            for _ in range(11000):
+                connection.send(request)
+                self.assertEqual(connection.read_response().body, b"visits=1")
+        finally:
+            connection.close()
+
+        # The same IP as the flood , but it came back before. Another IP , that did not come back yet.
+        self.assertEqual(self.request("GET", "/session.html", [("Cookie", returning)]).body, b"visits=3")
+        self.assertEqual(self._visit_from("127.0.0.2", newcomer).body, b"visits=2")
+
+
+class TestCooldown(ServerTestCase):
+    server_binary = TESTSERVICE_BINARY
+
+    def test_01_status_code_survives_the_cooldown(self):
+        first = self.request("GET", "/cooldown.html")
+        second = self.request("GET", "/cooldown.html")
+        self.assertEqual((first.status, first.body), (503, b"calls=1"))
+        self.assertEqual((second.status, second.body), (503, b"calls=1"))
+        self.assertTrue(first.header_all("Set-Cookie"))
+        self.assertFalse(second.header_all("Set-Cookie"))  # it was meant for the first visitor
+
+
 class ApiTests:
     """Shared by the epoll and io_uring transports."""
 

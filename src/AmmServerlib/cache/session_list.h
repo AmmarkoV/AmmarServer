@@ -25,27 +25,45 @@ struct sessionEntry
   char token[SESSION_TOKEN_STRING_SIZE];
   time_t created;
   time_t lastSeen;
+  unsigned char cameBack;    //The client has sent this session's cookie back at least once
+  unsigned int ownerBucket;  //Which sessionListContext::sessionsOfBucket counter this session is part of
+  struct sessionListContext * list;
   struct hashMap * data;
   pthread_mutex_t lock;
 };
+
+/** @brief Sessions are counted per creating IP , IPs are hashed into this many counters */
+#define SESSION_OWNER_BUCKETS 4096
 
 /** @brief The session list is a hashmap of token string -> struct sessionEntry* ( see hashmap.h ) */
 struct sessionListContext
 {
   struct hashMap * sessionTable;
   pthread_mutex_t tableLock;
+  unsigned int sessionsOfBucket[SESSION_OWNER_BUCKETS]; //Guarded by tableLock
 };
 
 struct sessionListContext * sessionList_initialize(const char * serverName);
 int sessionList_close(struct sessionListContext * sessionList);
 
+/** @brief Resolves the session of an incoming request from its session cookie value , without creating one. This is what
+           every request to a useSessionLifecycle resource does , the session itself is only created once something is
+           stored in it ( see _SESSIONset() ) so that visitors nothing is remembered about do not take up a slot.
+* @retval 1=Success ( sessionTokenOut is valid ) , 0=No cookie , or it is unknown/expired */
+int sessionList_Resume(
+                        struct sessionListContext * sessionList,
+                        const char * cookieValue,
+                        char * sessionTokenOut,
+                        unsigned int sessionTokenOutSize
+                      );
+
 /** @brief Resolves the session for an incoming request from its session cookie value, creating a fresh one if
            `cookieValue` is empty/unknown/expired. Always succeeds ( barring OOM ) - PHP's session_start()
-           auto-create behaviour, just triggered by the resource's useSessionLifecycle flag instead of an
-           explicit call. Does not touch cookies/HTTP at all ; the caller ( dynamic_requests.c ) is responsible
+           auto-create behaviour. Does not touch cookies/HTTP at all ; the caller is responsible
            for calling AmmServer_SetCookie() when *isNewSession comes back 1.
 * @param The session store
-* @param Connection IP - currently unused, reserved for future IP-binding/anti-hijacking checks
+* @param Connection IP ( can be 0 ) - decides whose sessions are evicted first when the store is full , a session is not
+         bound to it
 * @param The session cookie value from the incoming request, or 0/empty if none was sent
 * @param Browser identifier - currently unused, reserved for future fingerprint checks
 * @param Output buffer that receives the resolved/created session token ( NUL-terminated )

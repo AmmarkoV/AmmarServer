@@ -1,7 +1,7 @@
 /* Minimal AmmarServer application used only by the test suite ( tests/test_application.py ).
  *
  *   testservice <ammarserver arguments>          dynamic pages : /cookie.html , /session.html , /echo.html , /size.html , /typed ,
- *                                                /virtual/folder/echo ( a folder that does not exist on disk )
+ *                                                /cooldown.html , /virtual/folder/echo ( a folder that does not exist on disk )
  *   testservice -api <rings> -p PORT -bind IP    API mode ( rings=0 : epoll layer , >0 : io_uring ) ; on the epoll
  *                                                layer GET /ws upgrades to a WebSocket that answers one text message
  *                                                ( the path and what was pipelined behind the handshake ) and closes
@@ -22,6 +22,7 @@ static struct AmmServer_RH_Context echoPage={0};
 static struct AmmServer_RH_Context sizePage={0};
 static struct AmmServer_RH_Context typedPage={0};
 static struct AmmServer_RH_Context nestedPage={0};
+static struct AmmServer_RH_Context cooldownPage={0};
 
 //Echoes the "flavor" cookie back and , when asked with ?set=value ( or a POST field "set" ) , sets it
 static void * cookie_callback(struct AmmServer_DynamicRequest * rqst)
@@ -35,13 +36,17 @@ static void * cookie_callback(struct AmmServer_DynamicRequest * rqst)
   return 0;
 }
 
-//Counts the visits of one session
+//Counts the visits of one session , ?peek=1 only looks
 static void * session_callback(struct AmmServer_DynamicRequest * rqst)
 {
   char value[32];
-  unsigned int visits=_SESSIONuint(rqst,"visits")+1;
-  snprintf(value,sizeof(value),"%u",visits);
-  _SESSIONset(rqst,"visits",value);
+  unsigned int visits=_SESSIONuint(rqst,"visits");
+  if (!_GETexists(rqst,"peek"))
+   {
+     ++visits;
+     snprintf(value,sizeof(value),"%u",visits);
+     _SESSIONset(rqst,"visits",value);
+   }
   snprintf(rqst->content,rqst->MAXcontentSize,"visits=%u",visits);
   rqst->contentSize=strlen(rqst->content);
   return 0;
@@ -77,6 +82,18 @@ static void * typed_callback(struct AmmServer_DynamicRequest * rqst)
   unsigned int status=_GETuint(rqst,"status");
   if (status!=0) { rqst->headerResponse=status; }
   snprintf(rqst->content,rqst->MAXcontentSize,"{\"typed\":true}");
+  rqst->contentSize=strlen(rqst->content);
+  return 0;
+}
+
+//One page for everybody , made at most once a minute , that is a 503 and sets a cookie
+static void * cooldown_callback(struct AmmServer_DynamicRequest * rqst)
+{
+  static unsigned int calls=0;
+  ++calls;
+  rqst->headerResponse=503;
+  AmmServer_SetCookie(rqst,"first","visitor",0,1);
+  snprintf(rqst->content,rqst->MAXcontentSize,"calls=%u",calls);
   rqst->contentSize=strlen(rqst->content);
   return 0;
 }
@@ -178,6 +195,7 @@ int main(int argc,char *argv[])
      AmmServer_AddResourceHandler(server,&typedPage,"/typed",4096,0,&typed_callback,DIFFERENT_PAGE_FOR_EACH_CLIENT);
      if (!AmmServer_SetResourceHandlerContentType(server,&typedPage,"application/json")) { return 1; }
      AmmServer_AddResourceHandler(server,&nestedPage,"/virtual/folder/echo",4096,0,&echo_callback,DIFFERENT_PAGE_FOR_EACH_CLIENT);
+     AmmServer_AddResourceHandler(server,&cooldownPage,"/cooldown.html",4096,60000,&cooldown_callback,SAME_PAGE_FOR_ALL_CLIENTS);
      //Must be refused ( it would inject a header ) , so /echo.html keeps the type of its extension
      if (AmmServer_SetResourceHandlerContentType(server,&echoPage,"text/plain\r\nX-Injected: 1")) { return 1; }
    }
@@ -190,6 +208,7 @@ int main(int argc,char *argv[])
   AmmServer_RemoveResourceHandler(server,&sizePage,1);
   AmmServer_RemoveResourceHandler(server,&typedPage,1);
   AmmServer_RemoveResourceHandler(server,&nestedPage,1);
+  AmmServer_RemoveResourceHandler(server,&cooldownPage,1);
   AmmServer_Stop(server);
   return 0;
 }

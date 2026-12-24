@@ -268,6 +268,21 @@ int recalculateHeaderFieldsBasedOnANewBaseAddress(
 
 
 
+/*
+  FIX (valid uploads refused) : MAX_POST_TRANSACTION_SIZE limits the request BODY ( that is what ValidateParsedRequest()
+  compares it to ) but the buffer , which holds header + body , was not allowed to be any bigger than that either. So a
+  body that fit the limit by less than the size of its own header was accepted and then answered with a 400. The header
+  ( and the framing of a chunked body ) now come on top of the limit.
+*/
+static unsigned int MaximumRequestBufferSize(const struct AmmServer_Instance * instance,const struct HTTPHeader * hdr)
+{
+  unsigned long maximum = instance->settings.MAX_POST_TRANSACTION_SIZE;
+  if (hdr->headerRAWHeadSize!=0) { maximum += (unsigned long) hdr->headerRAWHeadSize+1; }
+  if (hdr->chunked)              { maximum += (unsigned long) instance->settings.MAX_POST_TRANSACTION_SIZE/16 + 1024; }
+  if (maximum>0xFFFFFF00UL)      { maximum  = 0xFFFFFF00UL; } //Sizes are unsigned int
+  return (unsigned int) maximum;
+}
+
 int growHeader(struct HTTPTransaction * transaction)
 {
  if (transaction==0)  { return 0; }
@@ -284,6 +299,7 @@ int growHeader(struct HTTPTransaction * transaction)
   //In case realloc changes our base address we will need to recalculate all of our pointers..
   char * oldHeaderAddress    = hdr->headerRAW;
   unsigned int oldHeaderSize = hdr->MAXheaderRAWSize;
+  unsigned int maximumSize   = MaximumRequestBufferSize(instance,hdr);
 
   //The new wannabe header size is defined by our previous plus the growth step from our configurations
   unsigned int wannabeHeaderSize = hdr->MAXheaderRAWSize + HTTP_POST_GROWTH_STEP_REQUEST_HEADER;
@@ -292,7 +308,7 @@ int growHeader(struct HTTPTransaction * transaction)
   if (hdr->headerRAWRequestedSize!=0)
   {
    //And if we are still under the maximum POST transaction header size
-   if (hdr->headerRAWRequestedSize <= instance->settings.MAX_POST_TRANSACTION_SIZE)
+   if (hdr->headerRAWRequestedSize <= maximumSize)
    {
     wannabeHeaderSize = hdr->headerRAWRequestedSize ; // + transaction->incomingHeader.headerHeadSize;
    } else
@@ -300,7 +316,7 @@ int growHeader(struct HTTPTransaction * transaction)
     AmmServer_Error(
                     "Configuration does not allow growing the incoming header accomodation memory any more ( now %u / limit %u )",
                     hdr->headerRAWRequestedSize,
-                    instance->settings.MAX_POST_TRANSACTION_SIZE
+                    maximumSize
                    );
     AmmServer_Error("This header should be probably handled by dumping to /tmp/files");
     hdr->dumpedToFile=1;
@@ -336,11 +352,11 @@ int growHeader(struct HTTPTransaction * transaction)
 
 
  //There is still room for incrementing the size of the buffer
-  if (hdr->MAXheaderRAWSize < instance->settings.MAX_POST_TRANSACTION_SIZE )
+  if (hdr->MAXheaderRAWSize < maximumSize )
    {
      //We will not allow the header to be any more than our settings allow..!
-     if (wannabeHeaderSize > instance->settings.MAX_POST_TRANSACTION_SIZE )
-                { wannabeHeaderSize = instance->settings.MAX_POST_TRANSACTION_SIZE; }
+     if (wannabeHeaderSize > maximumSize )
+                { wannabeHeaderSize = maximumSize; }
 
      //We will not allow the header to be any more than our settings allow..!
      char  * newBuffer = (char * )  realloc (hdr->headerRAW , sizeof(char) * (wannabeHeaderSize+1) );
@@ -380,161 +396,94 @@ int growHeader(struct HTTPTransaction * transaction)
 
 
 
-/*Once a chunked request is identified , the bytes after the header's blank
-  line are chunk framing , not HTTP header lines.  Cap the line walker at
-  headerRAWHeadSize+1 so chunk sizes / multipart data are never run through
-  AnalyzeHTTPLineRequest() ( which would let body data overwrite request
-  fields ).  The limit is relative to the parsing start offset captured when
-  the current call began , because output->parsingStartOffset advances while
-  the walk is in progress.*/
-static unsigned int CapRequestLengthToHeaderEnd(
-                                                 struct HTTPHeader * output,
-                                                 unsigned int startOffset,
-                                                 unsigned int requestLength
-                                               )
+/*Record the HTTP header end ( the first blank line ) the first time it is visible. Later body bytes ( e.g. a multipart
+  part's own blank line ) must never move it , so it is captured once.
+  FIX (quadratic CPU DoS) : this used to search from the first byte after every recv(). It now resumes , the last 3 bytes
+  already seen are only looked at again as the beginning of a CRLFCRLF.*/
+static void LocateHeaderEnd(struct HTTPHeader * output)
 {
-  if ( (!output->chunked) || (output->headerRAWHeadSize==0) ) { return requestLength; }
+  if (output->headerRAWHeadSize!=0) { return; }
 
-  unsigned int headerEndAbsolute=output->headerRAWHeadSize+1;
-  if (headerEndAbsolute<=startOffset) { return 0; }
+  unsigned int from=(output->headerEndScanOffset>3) ? output->headerEndScanOffset-3 : 0;
+  if (output->headerRAWSize<from+4) { return; }
 
-  unsigned int headerLimit=headerEndAbsolute-startOffset;
-  if (requestLength>headerLimit) { return headerLimit; }
-  return requestLength;
+  unsigned int headerEnd=0;
+  if (HTTPHeaderScanForHeaderEndFromStart(output->headerRAW+from,output->headerRAWSize-from,&headerEnd))
+     { output->headerRAWHeadSize=from+headerEnd; }
+  output->headerEndScanOffset=output->headerRAWSize;
 }
 
+/*How many bytes of the request the line walker may look at right now.
+  The only lines of a body it is needed for are the boundaries of a ( not chunked ) multipart POST. Chunk framing must never
+  be run through AnalyzeHTTPLineRequest() , which would let body data overwrite request fields ( its boundaries are found
+  after it is decoded ) , and there is nothing to find in any other body , so the walk ends with the header.
+  Whether the request is chunked or has a boundary is known once the walk has passed all of its headers.*/
+static unsigned int LineWalkerLimit(const struct HTTPHeader * output)
+{
+  unsigned int limit=output->headerRAWSize;
+  if (limit>output->MAXheaderRAWSize) { limit=output->MAXheaderRAWSize; }
+
+  if (output->headerRAWHeadSize==0) { return limit; }
+  if ( (output->requestType==POST) && (MASTER_ENABLE_POST) && (!output->chunked) && (output->boundary!=0) ) { return limit; }
+
+  unsigned int headerLength=output->headerRAWHeadSize+1;
+  return (limit>headerLength) ? headerLength : limit;
+}
+
+/*
+  Feeds every complete line that has arrived to the line analyzers , called after every recv().
+
+  FIX (request smuggling) : A CR ends a line and the LF after it was skipped along with it , but only if it had already
+  arrived. When a recv() ended exactly between the two , the next call took the LF for the first character of the next
+  header , "\nContent-Length: 40" was not recognized and the body was then served as a request of its own. Line breaks are
+  now never part of a line , so it does not matter how a request is split.
+
+  FIX (quadratic CPU DoS) : Every call also walked again from the start of the unfinished line , which for an upload
+  without line breaks is all of its body. A 4MB upload in 1400 byte segments cost 10 seconds of CPU.
+*/
 int keepAnalyzingHTTPHeader(struct AmmServer_Instance * instance,struct HTTPTransaction * transaction)
 {
-  //fprintf(stderr,"keepAnalyzingHTTPHeader checks\n");
   if (instance==0)          { return 0; }
   if (transaction==0)       { return 0; }
 
   struct HTTPHeader * output  = &transaction->incomingHeader;
 
   //We will not waste our time with failed requests..
-  if (output==0)                { return 0; }
   if (output->headerRAW==0)     { return 0; }
   if (output->headerRAWSize==0) { return 0; }
 
-  // Record the HTTP header end (the first blank line) the first time it is
-  // visible, while the buffer is still pristine.  AnalyzeHTTPLineRequest() below
-  // tokenises the header in place and overwrites that CRLFCRLF; for multipart
-  // POSTs a later re-scan (HTTPRequestIsComplete) would then lock onto the first
-  // multipart part's blank line instead, pushing headerRAWHeadSize past the
-  // part preamble.  Since that preamble is also inside Content-Length, the
-  // expected size (Content-Length + headerRAWHeadSize) over-counted it and the
-  // request never completed (recv blocked until SO_RCVTIMEO).  Captured once.
-  if (output->headerRAWHeadSize==0)
-  {
-    unsigned int httpHeaderEnd=0;
-    if (HTTPHeaderScanForHeaderEndFromStart(output->headerRAW,output->headerRAWSize,&httpHeaderEnd))
-       { output->headerRAWHeadSize=httpHeaderEnd; }
-  }
+  if (output->headerRAWSize>output->MAXheaderRAWSize) { warningID(ASV_WARNING_REACHED_MAX_BUFFER_SIZE); }
 
+  LocateHeaderEnd(output);
 
-  char * webserver_root = instance->webserver_root;
-  unsigned int startOffset=output->parsingStartOffset;
-  char * request = output->headerRAW + startOffset;
-  char * startOfNewLine=request;
-  unsigned int requestLength = transaction->incomingHeader.headerRAWSize - startOffset;
-  requestLength=CapRequestLengthToHeaderEnd(output,startOffset,requestLength);
+  unsigned int lineStart=output->parsingStartOffset;
+  unsigned int position=(output->parsingResumeOffset>lineStart) ? output->parsingResumeOffset : lineStart;
 
-  //--------------------------------------------------------------------------------
-  //--------------------------------------------------------------------------------
-  //--------------------------------------------------------------------------------
-
-  //In case our headerRAWSize is bigger than our allocation this is wrong and we should correct it here..
-  if (requestLength>transaction->incomingHeader.MAXheaderRAWSize)
-     {
-        requestLength=transaction->incomingHeader.MAXheaderRAWSize;
-        warningID(ASV_WARNING_REACHED_MAX_BUFFER_SIZE);
-     }
-
-  unsigned int i=0,newLineLength=0;
-
-
-  while  (i<requestLength)
+  //The limit is asked for again on every byte because the line just analyzed may have changed it
+  while (position<LineWalkerLimit(output))
    {
-     //Transfer-Encoding can be discovered partway through this call , so the
-     //limit is re-applied before every byte ( cheap and keeps the loop correct
-     //when header + body arrive in the same recv ).
-     requestLength=CapRequestLengthToHeaderEnd(output,startOffset,requestLength);
-     if (i>=requestLength) { break; }
+     char c = output->headerRAW[position];
+     if ( (c==CR) || (c==LF) )
+      {
+        if (position>lineStart)
+         {
+           ++output->parsingCurrentLine;
+           char * line=output->headerRAW+lineStart;
+           unsigned int lineLength=position-lineStart;
 
-     //fprintf(stderr,"steady\n");
-     unsigned char r = request[i];
-     //fprintf(stderr,"go\n");
-
-     switch (r)
-     {
-        //If we reached a CR or LF character we might found a new line!
-        case 13 :
-        case 10 :
-                  if (newLineLength>0)
-                  {
-                    //We've reached keepAnalyzingHTTPHeadera new line! , lets process the previous one
-                    ++output->parsingCurrentLine;
-
-                    //Bytes after the header's blank line are body data, not request
-                    //headers.  Non-chunked POST bodies still need the POST scanner
-                    //( multipart boundary registration ) , but they must never go
-                    //through AnalyzeHTTPLineRequest : a body line "Host:" / "Range:" /
-                    //"Transfer-Encoding:" used to be able to rewrite the request.
-                    unsigned int lineOffset=(unsigned int)(startOfNewLine-output->headerRAW);
-                    unsigned char lineIsBody=(output->headerRAWHeadSize>0) &&
-                                              (lineOffset>=output->headerRAWHeadSize+1);
-                    if (lineIsBody)
-                     {
-                       if ( (output->requestType==POST) && (MASTER_ENABLE_POST) )
-                        {
-                          AnalyzePOSTLineRequest(
-                                                  instance,
-                                                  output,
-                                                  startOfNewLine,
-                                                  newLineLength,
-                                                  output->parsingCurrentLine
-                                                );
-                        }
-                     } else
-                     {
-                       AnalyzeHTTPLineRequest(
-                                               instance,
-                                               output,
-                                               startOfNewLine,
-                                               newLineLength,
-                                               output->parsingCurrentLine,
-                                               webserver_root
-                                             );
-                     }
-
-                    newLineLength=0;
-
-                    startOfNewLine = request+(i+1); //+1 gets past current CR or LF
-                    r = *startOfNewLine;
-                    switch (r)
-                      { //Some hosts transmit CR LF so lets test for a second character
-                        case 13 :
-                        case 10 :
-                             ++startOfNewLine;
-                             ++i;
-                        break;
-                      };
-                    //Remember where we are : the start of the next unprocessed line , *including* the CR/LF just skipped.
-                    //This used to add only newLineLength , leaving out the line terminators , so when a request arrived in
-                    //more than one recv ( e.g. a keep-alive POST whose body comes in a later TCP segment ) the next call
-                    //resumed a few bytes too early and re-analyzed already processed ( and in-place tokenized ) lines ,
-                    //registering the multipart boundaries twice and losing every POST field.
-                    output->parsingStartOffset = (unsigned int) (startOfNewLine - output->headerRAW);
-                    break;
-                  }
-        default :
-                  ++newLineLength;
-                 break;
-     };
-
-     ++i;
+           //Bytes after the header's blank line are body data , not request headers : a body line "Host:" / "Range:" /
+           //"Transfer-Encoding:" must not be able to rewrite the request , so it only goes through the POST scanner.
+           if ( (output->headerRAWHeadSize>0) && (lineStart>output->headerRAWHeadSize) )
+            { AnalyzePOSTLineRequest(instance,output,line,lineLength,output->parsingCurrentLine); } else
+            { AnalyzeHTTPLineRequest(instance,output,line,lineLength,output->parsingCurrentLine,instance->webserver_root); }
+         }
+        lineStart=position+1;
+      }
+     ++position;
    }
 
+  output->parsingStartOffset=lineStart;
+  output->parsingResumeOffset=position;
   return 1;
 }
 
@@ -547,15 +496,7 @@ int HTTPRequestIsComplete(struct AmmServer_Instance * instance,struct HTTPTransa
 
   if ( (transaction->incomingHeader.requestType == POST) && (transaction->incomingHeader.chunked) )
   {
-     if (transaction->incomingHeader.headerRAWHeadSize==0)
-       {
-         HTTPHeaderScanForHeaderEndFromStart(
-                                             transaction->incomingHeader.headerRAW ,
-                                             transaction->incomingHeader.headerRAWSize ,
-                                             &transaction->incomingHeader.headerRAWHeadSize
-                                            );
-       }
-
+     LocateHeaderEnd(&transaction->incomingHeader);
      if (transaction->incomingHeader.headerRAWHeadSize==0) { return 0; } //Header is still arriving
 
      unsigned int headerLength=transaction->incomingHeader.headerRAWHeadSize+1;
@@ -565,12 +506,15 @@ int HTTPRequestIsComplete(struct AmmServer_Instance * instance,struct HTTPTransa
      unsigned int bodyLength=transaction->incomingHeader.headerRAWSize-headerLength;
      unsigned int decodedSize=0;
 
-     enum HTTPChunkedScanResult scanResult=HTTPChunkedBodyScan(
-                                                                body,
-                                                                bodyLength,
-                                                                instance->settings.MAX_POST_TRANSACTION_SIZE,
-                                                                &decodedSize
-                                                              );
+     //FIX (quadratic CPU DoS) : resumes after the last complete chunk , this used to walk all of them on every recv()
+     enum HTTPChunkedScanResult scanResult=HTTPChunkedBodyScanResume(
+                                                                      body,
+                                                                      bodyLength,
+                                                                      instance->settings.MAX_POST_TRANSACTION_SIZE,
+                                                                      &transaction->incomingHeader.chunkedScanOffset,
+                                                                      &transaction->incomingHeader.chunkedScanDecoded,
+                                                                      &decodedSize
+                                                                    );
 
      if (scanResult==HTTP_CHUNKED_COMPLETE) { return 1; }
 
@@ -596,7 +540,7 @@ int HTTPRequestIsComplete(struct AmmServer_Instance * instance,struct HTTPTransa
      if (transaction->incomingHeader.headerRAWSize>=transaction->incomingHeader.MAXheaderRAWSize)
       {
         if ( (!instance->settings.ENABLE_POST) || (!MASTER_ENABLE_POST) ||
-             (transaction->incomingHeader.MAXheaderRAWSize>=instance->settings.MAX_POST_TRANSACTION_SIZE) )
+             (transaction->incomingHeader.MAXheaderRAWSize>=MaximumRequestBufferSize(instance,&transaction->incomingHeader)) )
          {
            AmmServer_Warning("Chunked request body does not fit in the maximum transaction size\n");
            transaction->incomingHeader.failed=1;
@@ -612,17 +556,8 @@ int HTTPRequestIsComplete(struct AmmServer_Instance * instance,struct HTTPTransa
   if (transaction->incomingHeader.requestType == POST)
   {
      //POST Requests have a Content-Length , and we detect their end using that..
-     //headerRAWHeadSize is captured once on the pristine buffer in
-     //keepAnalyzingHTTPHeader(); only fall back to scanning here if that did not
-     //happen (re-scanning now would hit the in-place-tokenised header).
-     if (transaction->incomingHeader.headerRAWHeadSize==0)
-       {
-         HTTPHeaderScanForHeaderEndFromStart(
-                                             transaction->incomingHeader.headerRAW ,
-                                             transaction->incomingHeader.headerRAWSize ,
-                                             &transaction->incomingHeader.headerRAWHeadSize
-                                            );
-       }
+     //headerRAWHeadSize is normally already captured by keepAnalyzingHTTPHeader()
+     LocateHeaderEnd(&transaction->incomingHeader);
 
      //Never decide completion before the header's terminating blank line exists.
      //Without it httpHeaderLength is 0 and a Content-Length equal to the bytes
@@ -639,7 +574,9 @@ int HTTPRequestIsComplete(struct AmmServer_Instance * instance,struct HTTPTransa
      if (httpHeaderLength>0) { httpHeaderLength+=1; }
      unsigned int totalHTTPRecvSize = transaction->incomingHeader.ContentLength + httpHeaderLength;
 
+     #if DEBUG_MESSAGES //Once per recv() of every upload
      fprintf(stderr,"Our header content length is %lu , we got %u bytes at a buffer of %u bytes \n" , transaction->incomingHeader.ContentLength , transaction->incomingHeader.headerRAWSize , transaction->incomingHeader.MAXheaderRAWSize );
+     #endif // DEBUG_MESSAGES
      if (transaction->incomingHeader.ContentLength> instance->settings.MAX_POST_TRANSACTION_SIZE)
      {
        fprintf(stderr,"Requested POST Size is too big calling it a day if we got the initial..!");
@@ -650,6 +587,7 @@ int HTTPRequestIsComplete(struct AmmServer_Instance * instance,struct HTTPTransa
      } else
      if (totalHTTPRecvSize >  transaction->incomingHeader.headerRAWSize )
      {
+       #if DEBUG_MESSAGES //The rest of the body simply has not arrived yet , this is not something to warn about on every recv()
        AmmServer_Warning(
                           "Header needs more space ( Recvd = %u Bytes / Header size = %u Bytes / MAX allowed size = %u Bytes )..!",
                           totalHTTPRecvSize,
@@ -664,7 +602,7 @@ int HTTPRequestIsComplete(struct AmmServer_Instance * instance,struct HTTPTransa
           {
             AmmServer_Warning("You might consider tuning your AMMSET_MAX_POST_TRANSACTION_SIZE parameter to increase it ..!\n");
           }
-
+       #endif // DEBUG_MESSAGES
 
        transaction->incomingHeader.headerRAWRequestedSize = totalHTTPRecvSize;
        return 0;

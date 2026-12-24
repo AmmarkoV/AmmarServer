@@ -6,12 +6,15 @@
 #include <unistd.h>
 #include <stdint.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include "../server_configuration.h"
 #include "../security/banlist.h"
+#include "../tools/time_provider.h"
 // --------------------------------------------
 
 int ASRV_SSL_InitContext(struct AmmServer_Instance * instance)
@@ -68,6 +71,47 @@ int ASRV_SSL_InitContext(struct AmmServer_Instance * instance)
 }
 
 
+/*
+  FIX (remote DoS) : The TLS handshake used to run before any socket timeout was set , so a client that connected to the HTTPS
+  port and sent nothing held its thread forever ( MAX_CLIENT_THREADS of them and nobody else is served ). SO_RCVTIMEO alone
+  would not be enough : OpenSSL keeps calling recv() until it has a whole TLS record , so one byte every few seconds restarts
+  it without us ever getting control back. TLS sockets are therefore non-blocking and all the waiting happens here , where it
+  can be measured.
+*/
+int ASRV_SSL_WaitForSocket(struct HTTPTransaction * transaction,SSL * ssl,int sslResult,int idleSeconds,unsigned long deadlineMS,int * timedOut)
+{
+    if (timedOut!=0) { *timedOut=0; }
+
+    struct pollfd waitFor;
+    memset(&waitFor,0,sizeof(waitFor));
+    waitFor.fd = transaction->clientSock;
+    switch (SSL_get_error(ssl,sslResult))
+    {
+        case SSL_ERROR_WANT_READ  : waitFor.events=POLLIN;  break;
+        case SSL_ERROR_WANT_WRITE : waitFor.events=POLLOUT; break;
+        default : return 0;
+    }
+
+    unsigned long now = GetTickCountAmmServ();
+    unsigned long until = (idleSeconds>0) ? now+(unsigned long) idleSeconds*1000 : 0; //0 = configured to wait forever
+    if ( (deadlineMS!=0) && ( (until==0) || (deadlineMS<until) ) ) { until=deadlineMS; }
+
+    for (;;)
+    {
+        int waitMS=-1;
+        if (until!=0)
+        {
+            if (now>=until) { if (timedOut!=0) { *timedOut=1; } return 0; }
+            waitMS=(int) (until-now);
+        }
+        int ready=poll(&waitFor,1,waitMS);
+        if (ready>0) { return 1; }
+        if ( (ready<0) && (errno!=EINTR) ) { return 0; }
+        now=GetTickCountAmmServ();
+    }
+}
+
+
 int ASRV_SSL_AcceptConnection(struct AmmServer_Instance * instance,
                                struct HTTPTransaction    * transaction,
                                int                        clientsock)
@@ -94,7 +138,31 @@ int ASRV_SSL_AcceptConnection(struct AmmServer_Instance * instance,
     fprintf(stderr, "ASRV_SSL_AcceptConnection: starting SSL_accept on fd=%d\n", clientsock);
     #endif // DEBUG_MESSAGES
 
-    int ret = SSL_accept(ssl);
+    int socketFlags = fcntl(clientsock,F_GETFL,0);
+    if ( (socketFlags<0) || (fcntl(clientsock,F_SETFL,socketFlags|O_NONBLOCK)<0) )
+    {
+        perror("ASRV_SSL_AcceptConnection: fcntl()");
+        SSL_free(ssl);
+        return 0;
+    }
+
+    unsigned long deadlineMS = (varSocketTimeoutREAD_seconds>0) ?
+                                GetTickCountAmmServ()+(unsigned long) varSocketTimeoutREAD_seconds*REQUEST_DEADLINE_IN_READ_TIMEOUTS*1000 : 0;
+    int timedOut=0;
+    int ret=0;
+    do
+    {
+        ERR_clear_error(); //SSL_get_error() and the check below also look at what an earlier connection left in this thread's queue
+        ret = SSL_accept(ssl);
+    } while ( (ret<=0) && (ASRV_SSL_WaitForSocket(transaction,ssl,ret,varSocketTimeoutREAD_seconds,deadlineMS,&timedOut)) );
+
+    if (timedOut)
+    {   //Not a strike , a phone that lost its signal looks the same
+        fprintf(stderr, "ASRV_SSL_AcceptConnection: handshake timed out from %s\n", transaction->ipStr);
+        SSL_free(ssl);
+        return 0;
+    }
+
     if (ret <= 0)
     {
         int err = SSL_get_error(ssl, ret);

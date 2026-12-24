@@ -1,5 +1,7 @@
 #include "networkAbstraction.h"
 #include "openssl_server.h"
+#include "../server_configuration.h"
+#include "../tools/time_provider.h"
 // --------------------------------------------
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +18,7 @@
 // --------------------------------------------
 #if USE_OPENSSL
  #include <openssl/ssl.h>
+ #include <openssl/err.h>
 #endif // USE_OPENSSL
 // --------------------------------------------
 
@@ -72,11 +75,11 @@ int ASRV_Send(
     if (transaction->ssl != NULL)
       {
         int chunk = (remaining>(size_t) INT_MAX) ? INT_MAX : (int) remaining;
+        ERR_clear_error();
         opres = SSL_write(transaction->ssl, cursor, chunk);
         if (opres<=0)
           {
-            int sslError = SSL_get_error(transaction->ssl,(int) opres);
-            if ( (sslError==SSL_ERROR_WANT_WRITE) || (sslError==SSL_ERROR_WANT_READ) ) { if (errno==EINTR) { continue; } }
+            if (ASRV_SSL_WaitForSocket(transaction,transaction->ssl,(int) opres,varSocketTimeoutWRITE_seconds,0,0)) { continue; }
             return -1;
           }
       } else
@@ -112,7 +115,19 @@ ssize_t ASRV_Recv(
   #if USE_OPENSSL
   if (transaction->ssl != NULL)
     {
-      opres = SSL_read(transaction->ssl, buf, (int)len);
+      //Looks like recv() with SO_RCVTIMEO to the caller. The deadline is for a TLS record that arrives a byte at a time ,
+      //SSL_read() has nothing to return until all of it is here
+      unsigned long deadlineMS = (varSocketTimeoutREAD_seconds>0) ?
+                                  GetTickCountAmmServ()+(unsigned long) varSocketTimeoutREAD_seconds*REQUEST_DEADLINE_IN_READ_TIMEOUTS*1000 : 0;
+      int timedOut=0;
+      do
+      {
+        ERR_clear_error();
+        opres = SSL_read(transaction->ssl, buf, (int)len);
+      } while ( (opres<=0) && (ASRV_SSL_WaitForSocket(transaction,transaction->ssl,(int) opres,varSocketTimeoutREAD_seconds,deadlineMS,&timedOut)) );
+
+      if (timedOut) { opres=-1; errno=EWOULDBLOCK; } else
+      if ( (opres<0) && (errno==EWOULDBLOCK) ) { errno=ECONNRESET; } //errno is a leftover of the last wait , the connection failed
     } else
   #endif // USE_OPENSSL
     {

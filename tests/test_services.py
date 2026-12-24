@@ -67,6 +67,7 @@ class ServiceTest(unittest.TestCase):
     service = None
     binary = None
     first_page = "index.html"
+    environment = {}
 
     @classmethod
     def setUpClass(cls):
@@ -99,7 +100,7 @@ class ServiceTest(unittest.TestCase):
         cls.process = subprocess.Popen(
             [os.path.join(cls.folder, cls.binary), "-p", str(cls.port), "-bind", "127.0.0.1", "--nobanlist"],
             cwd=cls.temp_dir, stdout=cls.log, stderr=cls.log,
-            env=dict(os.environ, LD_LIBRARY_PATH=LIBRARY_DIR))
+            env=dict(os.environ, LD_LIBRARY_PATH=LIBRARY_DIR, **cls.environment))
         for _ in range(100):
             try:
                 if Client(cls.port).request(cls.first_page)[0] == 200:
@@ -175,6 +176,37 @@ class ShareTexTest(ServiceTest):
     def prepare(cls):
         os.makedirs(os.path.join(cls.data, "db"))
         os.makedirs(os.path.join(cls.data, "projects"))
+        # Stands in for LaTeX : a document compiles unless it says "broken"
+        tools = os.path.join(cls.temp_dir, "tools")
+        os.makedirs(tools)
+        with open(os.path.join(tools, "pdflatex"), "w", encoding="utf-8") as script:
+            script.write("#!/bin/sh\ngrep -q broken main.tex && exit 1\ncp main.tex main.pdf\n")
+        os.chmod(os.path.join(tools, "pdflatex"), 0o755)
+        cls.environment = {"PATH": tools + ":" + os.environ["PATH"]}
+
+    def test_empty_files_and_failed_compiles(self):
+        bob = Client(self.port)
+        bob.text("doSignup.html", {"username": "bob", "password": "secret3"})
+        project = re.search(r"project=(\w+)", bob.text("createProject.html", {"title": "Drafts"})).group(1)
+        files = os.path.join(self.data, "projects", project, "files")
+
+        def save(name, version, **fields):
+            return bob.text("saveFileContent.html", dict(fields, project=project, file=name, baseVersion=version))
+
+        bob.text("newFile.html", {"project": project, "relativePath": "chapter.tex"})
+        self.assertEqual(os.path.getsize(os.path.join(files, "chapter.tex")), 0)
+        self.assertEqual(save("chapter.tex", "1", content="something"), "2 0")
+        self.assertEqual(save("chapter.tex", "2"), "0 0")  # no content field at all : nothing to save
+        self.assertEqual(os.path.getsize(os.path.join(files, "chapter.tex")), len("something"))
+        self.assertEqual(save("chapter.tex", "2", content=""), "3 0")
+        self.assertEqual(os.path.getsize(os.path.join(files, "chapter.tex")), 0)
+
+        self.assertEqual(save("main.tex", "1", content="fine"), "2 0")
+        self.assertIn("###OK main_v1.pdf###", bob.text("compile.html", {"project": project}))
+        self.assertEqual(save("main.tex", "2", content="broken"), "3 0")
+        self.assertIn("###FAIL###", bob.text("compile.html", {"project": project}))
+        self.assertFalse(os.path.exists(os.path.join(files, "main_v2.pdf")))
+        self.assertEqual(bob.request("pdf.html?project=%s&v=1" % project)[2], b"fine")
 
     def test_private_project(self):
         alice, mallory = Client(self.port), Client(self.port)

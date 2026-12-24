@@ -164,8 +164,15 @@ struct HTTPHeader
    unsigned int failed;
    unsigned int dumpedToFile; //This is dummy
 
-   unsigned int parsingStartOffset;
+   unsigned int parsingStartOffset; //Start of the first line that has not been analyzed yet
    unsigned int parsingCurrentLine;
+
+   //Where each scan of the arriving request left off , so that every recv() only looks at the bytes it added.
+   //These are offsets and not pointers , growHeader() moving the buffer does not affect them.
+   unsigned int parsingResumeOffset;  //First byte the line walker has not seen yet
+   unsigned int headerEndScanOffset;  //First byte the search for the header's blank line has not seen yet
+   unsigned int chunkedScanOffset;    //First chunk that has not fully arrived yet , relative to the start of the body
+   unsigned int chunkedScanDecoded;   //Decoded bytes before chunkedScanOffset
 
 
    char * headerRAW; //This is the place where everything rests at..!
@@ -373,6 +380,7 @@ struct AmmServer_RH_Context
    unsigned int last_callback;
    unsigned int callback_every_x_msec;
    char callback_cooldown;
+   unsigned int lastResponseCode; //headerResponse of the callback that made the page in requestContext.content , 0 = 200
 
    //Serializes callback invocation for SAME_PAGE_FOR_ALL_CLIENTS resources , whose requestContext.content buffer
    //is shared by every concurrent request ; relies on zero-init ( ={0} ) being equivalent to PTHREAD_MUTEX_INITIALIZER
@@ -1497,6 +1505,7 @@ int _SESSIONexists(struct AmmServer_DynamicRequest * rqst,const char * name);
 
 /**
 * @brief Set ( or overwrite ) a SESSION field - the PHP $_SESSION['name']=value; equivalent
+*        A visitor that has no session yet gets one , and its cookie , the first time something is set
 * @ingroup SESSION
 * @retval 1=Success , 0=Failure*/
 int _SESSIONset(struct AmmServer_DynamicRequest * rqst,const char * name,const char * value);

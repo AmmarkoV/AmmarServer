@@ -135,6 +135,20 @@ static int ValidateParsedRequest(struct AmmServer_Instance * instance,struct HTT
   return 1;
 }
 
+/*
+  FIX (slow request DoS) : The only limit on how long a request may take to arrive was SO_RCVTIMEO , which starts over with
+  every recv(). A client sending one byte every few seconds kept its thread for hours , MAX_CLIENT_THREADS of them are enough
+  to refuse everybody else. See REQUEST_DEADLINE_IN_READ_TIMEOUTS.
+*/
+static int RequestTakesTooLong(const struct HTTPHeader * output,unsigned long startedMS)
+{
+  if (varSocketTimeoutREAD_seconds<=0) { return 0; } //Configured to wait forever
+
+  unsigned long allowedMS = (unsigned long) varSocketTimeoutREAD_seconds * REQUEST_DEADLINE_IN_READ_TIMEOUTS * 1000;
+  allowedMS += (unsigned long) output->headerRAWSize * 1000 / REQUEST_MINIMUM_BYTES_PER_SECOND;
+  return (GetTickCountAmmServ()-startedMS > allowedMS);
+}
+
 int receiveAndParseIncomingHTTPRequest(struct AmmServer_Instance * instance,struct HTTPTransaction * transaction)
 {
  //Clear incoming header structure..!
@@ -144,6 +158,7 @@ int receiveAndParseIncomingHTTPRequest(struct AmmServer_Instance * instance,stru
  unsigned int successulHTTPTransaction=1 , doneReceiving=0;
  int chunkedBodyDecoded=0;
  int opres=0;
+ unsigned long requestStartedMS=0; //When the first bytes arrived , the wait for them on a keep-alive connection does not count
 
  transaction->incomingHeader.headerRAWSize = 0 ;
  transaction->incomingHeader.MAXheaderRAWSize = MAX_HTTP_REQUEST_HEADER;
@@ -208,6 +223,7 @@ int receiveAndParseIncomingHTTPRequest(struct AmmServer_Instance * instance,stru
       //Count incoming data
       if (opres>0)
        { instance->statistics.totalDownloadKB+=(unsigned long) opres/1024; }
+      if (transaction->incomingHeader.headerRAWSize==0) { requestStartedMS=GetTickCountAmmServ(); }
       transaction->incomingHeader.headerRAWSize+=opres;
       //fprintf(stderr,"Got %d more bytes ( %u total / %u max )\n",opres,transaction->incomingHeader.headerRAWSize,transaction->incomingHeader.MAXheaderRAWSize);
 
@@ -246,6 +262,15 @@ int receiveAndParseIncomingHTTPRequest(struct AmmServer_Instance * instance,stru
        }
        doneReceiving=1;
        break;
+    }
+
+    if (RequestTakesTooLong(&transaction->incomingHeader,requestStartedMS))
+    {
+      AmmServer_Warning("Giving up on a request that arrives too slowly ( %u bytes so far )\n",transaction->incomingHeader.headerRAWSize);
+      AbortRequestWithError(instance,transaction,408);
+      successulHTTPTransaction=0;
+      doneReceiving=1;
+      break;
     }
 
     //Not complete yet : send the interim 100 Continue before blocking in recv() for the body.

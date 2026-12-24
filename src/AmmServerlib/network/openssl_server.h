@@ -13,6 +13,11 @@
                                   struct HTTPTransaction    * transaction,
                                   int                        clientsock);
 
+  /** TLS sockets are non-blocking. Wait until the one SSL_accept/SSL_read/SSL_write just failed on can continue , for up to
+      idleSeconds and not after deadlineMS ( GetTickCountAmmServ() time , 0 = none ).
+      Returns 1 = try again , 0 = timed out , or the failure was not about waiting. timedOut ( can be 0 ) tells which. */
+  int  ASRV_SSL_WaitForSocket(struct HTTPTransaction * transaction,SSL * ssl,int sslResult,int idleSeconds,unsigned long deadlineMS,int * timedOut);
+
   /** Send TLS close_notify and free the SSL object. Idempotent (safe to call twice). */
   void ASRV_SSL_ShutdownConnection(struct HTTPTransaction * transaction);
 

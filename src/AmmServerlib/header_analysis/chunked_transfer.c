@@ -15,9 +15,15 @@
 
    The scanner is incremental : it is called after every recv() with whatever
    bytes have arrived so far.  It never writes , so an incomplete request can
-   be re-scanned.  The decoder runs once , after the scanner has said COMPLETE ,
+   be re-scanned , and it can resume after the last chunk that has completely
+   arrived ( HTTPChunkedBodyScanResume ) so a long body is walked only once.
+   What can not be resumed , a chunk-size line and the trailer section , is
+   limited in size instead.  The decoder runs once , after the scanner has said COMPLETE ,
    and compacts the payload down over the framing in place.
 */
+
+#define MAX_CHUNK_SIZE_LINE 4096
+#define MAX_TRAILER_SECTION 8192
 
 static int HexValue(unsigned char c)
 {
@@ -62,6 +68,7 @@ static int ParseChunkSizeLine(
 
   //Chunk extensions ( anything between ';' and the end of the line ) are ignored
   while ( (pos<bodyLength) && (body[pos]!='\r') && (body[pos]!='\n') ) { ++pos; }
+  if (pos-*position>MAX_CHUNK_SIZE_LINE) { return -1; } //Nobody needs this , and it would be read again on every recv()
   if (pos>=bodyLength) { return 0; } //The EOL itself has not arrived yet
 
   if (body[pos]=='\r')
@@ -83,7 +90,7 @@ static int ParseChunkSizeLine(
 
 /*Consume the trailer section after the zero chunk.
   Returns 1=ok , 0=need more data , -1=malformed.*/
-static int ParseTrailerSection(const char * body,unsigned int bodyLength,unsigned int * position)
+static int FindTrailerSectionEnd(const char * body,unsigned int bodyLength,unsigned int * position)
 {
   unsigned int pos=*position;
 
@@ -129,22 +136,40 @@ static int ParseTrailerSection(const char * body,unsigned int bodyLength,unsigne
   return 0;
 }
 
+static int ParseTrailerSection(const char * body,unsigned int bodyLength,unsigned int * position)
+{
+  unsigned int start=*position;
+  int res=FindTrailerSectionEnd(body,bodyLength,position);
+
+  //Measured the same way whether it has all arrived or not , so how the body is split does not change the answer
+  unsigned int seen=((res==1) ? *position : bodyLength)-start;
+  if ( (res!=-1) && (seen>MAX_TRAILER_SECTION) ) { return -1; }
+  return res;
+}
+
 /*Shared walker.  writeBody==0 means scan only ; otherwise decoded bytes are
-  copied down ( write pointer never overtakes the read pointer ).*/
+  copied down ( write pointer never overtakes the read pointer ).
+  resumeOffset/resumeDecoded ( both or neither ) are where to start and get
+  moved past every chunk that has completely arrived.*/
 static enum HTTPChunkedScanResult WalkChunkedBody(
                                                    char * writeBody,
                                                    const char * body,
                                                    unsigned int bodyLength,
                                                    unsigned long maxDecodedSize,
+                                                   unsigned int * resumeOffset,
+                                                   unsigned int * resumeDecoded,
                                                    unsigned int * decodedSize
                                                  )
 {
-  unsigned int readPos=0;
+  unsigned int readPos=(resumeOffset!=0) ? *resumeOffset : 0;
   unsigned int writePos=0;
-  unsigned long decoded=0;
+  unsigned long decoded=(resumeDecoded!=0) ? *resumeDecoded : 0;
 
   for (;;)
    {
+     if (resumeOffset!=0)  { *resumeOffset=readPos; }
+     if (resumeDecoded!=0) { *resumeDecoded=(unsigned int) decoded; }
+
      unsigned long chunkSize=0;
      int res=ParseChunkSizeLine(body,bodyLength,&readPos,maxDecodedSize,decoded,&chunkSize);
      if (res==0) { return HTTP_CHUNKED_INCOMPLETE; } else
@@ -194,7 +219,20 @@ enum HTTPChunkedScanResult HTTPChunkedBodyScan(
                                               )
 {
   if (body==0) { return HTTP_CHUNKED_ERROR_BAD; }
-  return WalkChunkedBody(0,body,bodyLength,maxDecodedSize,decodedSize);
+  return WalkChunkedBody(0,body,bodyLength,maxDecodedSize,0,0,decodedSize);
+}
+
+enum HTTPChunkedScanResult HTTPChunkedBodyScanResume(
+                                                      const char * body,
+                                                      unsigned int bodyLength,
+                                                      unsigned long maxDecodedSize,
+                                                      unsigned int * resumeOffset,
+                                                      unsigned int * resumeDecoded,
+                                                      unsigned int * decodedSize
+                                                    )
+{
+  if ( (body==0) || (resumeOffset==0) || (resumeDecoded==0) ) { return HTTP_CHUNKED_ERROR_BAD; }
+  return WalkChunkedBody(0,body,bodyLength,maxDecodedSize,resumeOffset,resumeDecoded,decodedSize);
 }
 
 enum HTTPChunkedScanResult HTTPChunkedBodyDecode(
@@ -205,5 +243,5 @@ enum HTTPChunkedScanResult HTTPChunkedBodyDecode(
                                                 )
 {
   if (body==0) { return HTTP_CHUNKED_ERROR_BAD; }
-  return WalkChunkedBody(body,body,bodyLength,maxDecodedSize,decodedSize);
+  return WalkChunkedBody(body,body,bodyLength,maxDecodedSize,0,0,decodedSize);
 }
